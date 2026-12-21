@@ -22,6 +22,13 @@ installed from **Updates** in the settings (see the [README](README.md#updates))
   outputs off and says so, instead of opening them all at 0 dB. **Reset mix** keeps the levels
   and mutes of the outputs there. A Digiface starts as before: its driver has it at 0 dB already.
 - A gain typed in the channel settings keeps its decimals.
+- **Recording:** record straight from Openface, without a DAW. **Rec** in the top bar shows the
+  recorder: an **R** button on every input and playback strip to arm it, **Arm all** for each
+  row, and the recordings folder, running time and **Record** (Ctrl+R) in the top bar. Every
+  take gets a dated folder of its own inside the recordings folder (`~/Music/Openface` unless
+  you choose another), with one 24-bit WAV file per armed strip, named after the strip: mono
+  for a mono strip, stereo for a linked pair. Inputs are recorded before the mixer, playback
+  channels as programs play them. See [Recording](README.md#recording). (#77)
 - **Install in one line** on Arch, CachyOS, Debian, Ubuntu, Fedora and openSUSE:
   `curl -fsSL https://raw.githubusercontent.com/thomas-nelson23/Openface-Mixer/main/scripts/get.sh | bash`.
   `make install` now installs missing packages with apt, dnf and zypper as well as pacman
@@ -200,15 +207,23 @@ These changes were made and tested without the interface attached, and they ship
 people who have one can try them. Please try the points for your interface and
 [open an issue](https://github.com/thomas-nelson23/Openface-Mixer/issues) with what you find.
 
-**Every interface except the Digiface USB and the Fireface UCX II**
+**Every interface**
 
-- A first start, without a saved mix, leaves every output silent until its fader is raised.
+- Recording was built without an interface attached. Please record a take with a few inputs and
+  a playback channel armed and check that each file holds its own channel, that the time keeps
+  counting without "left out" in the message at the end, and that unplugging the interface mid-
+  take ends it with files that open. On the RayDAT and the AIO, whose driver orders its channels
+  differently from the mixer, please check AES and S/PDIF as well as ADAT.
+- Every interface except the Digiface: a first start, without a saved mix, leaves every output
+  silent until its fader is raised.
 
-**Fireface 802 and UFX models over USB**
+**Fireface UCX II, 802 and UFX models over USB**
 
 - After connecting, and after recalling a very different preset, every output volume, mute and
   setting is as the window shows it.
-- 802 and original UFX: a stereo playback in Mono keeps its phase.
+- UCX II: phase invert on an input and on an output, the Room EQ delay, and different EQ on the two
+  channels of an input pair that was stereo in the unit, after an engine restart.
+- 802 and UFX: a stereo playback in Mono keeps its phase.
 
 **Fireface 802**
 
