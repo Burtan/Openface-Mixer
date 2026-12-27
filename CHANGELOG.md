@@ -5,6 +5,12 @@ installed from **Updates** in the settings (see the [README](README.md#updates))
 
 ## Unreleased
 
+- **Choose what the meters show:** *Meters show* on the View tab offers **Peak + RMS** (as
+  before), **Peak**, **RMS** and **True peak**. The bar, the hold line and the number under the
+  meter follow the choice, and the clip lights work in all of them. True peak finds the level
+  between the samples (ITU-R BS.1770), so it can read above 0 dB; it covers inputs and playback.
+  Outputs keep showing the sample peak, because the interface mixes them itself and their audio
+  never reaches the computer. It replaces *Show RMS level*; your setting carries over. (#77)
 - **Fireface over USB (UCX II, 802, UFX models): settings the interface drops are sent again.**
   A second after the last change, Openface reads all settings back from the interface and sends
   again whatever didn't arrive; the mixer gains, which it can't read back, are sent a second

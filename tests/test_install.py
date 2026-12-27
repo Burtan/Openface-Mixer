@@ -282,7 +282,8 @@ class InstallTest(ScriptTest):
         tree = self.tmp / "tree"
         (tree / "engine").mkdir(parents=True)
         shutil.copy(REPO / "Makefile", tree)
-        shutil.copy(REPO / "engine" / "openface-mixer-recorder.c", tree / "engine")
+        for name in ("openface-mixer-recorder.c", "true_peak.h"):
+            shutil.copy(REPO / "engine" / name, tree / "engine")
         cc = self.stub / "cc"
         cc.write_text('#!/bin/sh\necho "$*" >> "$STUB/cc-log"\n: > engine/openface-mixer-recorder\n')
         cc.chmod(0o755)
