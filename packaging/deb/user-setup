@@ -1,0 +1,41 @@
+#!/bin/bash
+# Run by the package's postinst as each logged-in user, through their systemd, after an install
+# or an upgrade. What scripts/install.sh does after an update from a checkout: rewrite each saved
+# mix's engine files the way this version does and restart the engines that run. First, a copy
+# `make install` or the one-line installer put in the home folder is removed, because its
+# command, menu entry and services would be used instead of the package's. Its engines go on with
+# the package's, a login entry someone made for it starts the package's command, and the saved
+# mixes and the checkout it was installed from stay.
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+units="$config/systemd/user"
+old=$(sed -n 's|^ExecStart="\(.*\)/bin/openface-mixer-engine".*|\1|p' \
+    "$units/openface-mixer-engine.service" 2>/dev/null)
+old=${old:-$HOME/.local}
+enabled=() running=()
+if [[ $old == "$HOME"/* && -d $old/share/openface-mixer/openface_mixer ]]; then
+    for link in "$units"/*.wants/openface-mixer-engine*.service; do
+        if [ -L "$link" ]; then enabled+=("${link##*/}"); fi
+    done
+    mapfile -t running < <(systemctl --user list-units --plain --no-legend \
+        --state=active,activating 'openface-mixer-engine*' | awk '{print $1}')
+    # uninstall.sh deletes the login entries called openface-mixer-*
+    keep=$(mktemp -d)
+    cp -p "$config"/autostart/openface-mixer-*.desktop "$keep" 2>/dev/null
+    PREFIX="$old" bash "$(dirname "$0")/uninstall.sh"
+    cp -p "$keep"/*.desktop "$config/autostart/" 2>/dev/null
+    rm -rf "$keep"
+    for entry in "$config"/autostart/*.desktop; do
+        if grep -qF "$old/bin/openface-mixer" "$entry" 2>/dev/null; then
+            sed -i "s|$old/bin/openface-mixer|/usr/bin/openface-mixer|g" "$entry"
+        fi
+    done
+fi
+
+PYTHONPATH=/usr/share/openface-mixer /usr/bin/python3 -c '
+from openface_mixer.config import refresh_engine_files
+refresh_engine_files()
+'
+systemctl --user daemon-reload
+if ((${#enabled[@]})); then systemctl --user enable "${enabled[@]}"; fi
+if ((${#running[@]})); then systemctl --user start "${running[@]}"; fi
+systemctl --user try-restart 'openface-mixer-engine*'

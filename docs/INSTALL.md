@@ -15,6 +15,40 @@ that let it talk to the interface. Keep that folder: **Updates** in the settings
 it. Run the same line again to update or repair an install. `OPENFACE_DIR=/some/folder`
 before `bash` puts the checkout somewhere else.
 
+## Debian, Ubuntu and Mint packages
+
+Each [release](https://github.com/thomas-nelson23/Openface-Mixer/releases/latest) has two `.deb`
+files for 64-bit PCs (amd64):
+
+| System | File |
+| --- | --- |
+| Debian 13, Ubuntu 25.04 and newer, LMDE 7 | `openface-mixer_VERSION_amd64.deb` |
+| Ubuntu 24.04, Linux Mint 22 | `openface-mixer_VERSION_ubuntu24.04_amd64.deb` |
+
+The second one is larger because Ubuntu 24.04 has no PySide6 packages, so it brings its own. Open
+the file with your software installer, or install it in a terminal, from the folder it is in:
+
+```sh
+sudo apt install ./openface-mixer_VERSION_amd64.deb
+```
+
+apt adds what it needs, and there is nothing to compile. On Debian 12 and other older releases,
+use the quick install above.
+
+If you installed with the quick install or `make install` before, close the Openface Mixer window
+and install the package: it takes over from that copy and removes it from your home folder. Mixes,
+presets and settings stay, and the engines go on with the package's version. A keyboard shortcut
+you made with the full path `~/.local/bin/openface-mixer` needs just `openface-mixer` now. The downloaded source
+(`~/.local/src/Openface-Mixer` for the quick install) stays too; delete it if you don't need it.
+Someone who wasn't logged in at the time runs `make uninstall` in that folder themselves.
+
+**Updates** in the settings tells you when there is a newer release and opens its download page.
+Install the new `.deb` over the old one; the engines restart with the new version. Remove it with
+`sudo apt remove openface-mixer`. Mixes and presets stay in `~/.config/openface-mixer`.
+
+To build a package for the system you are on, install the build packages for Debian and Ubuntu
+below and `dpkg-dev`, then run `packaging/deb/build-deb.sh`. It writes to `dist/`.
+
 ## Requirements
 
 - Linux 6.12 or newer (Digiface USB support in `snd-usb-audio`), or for the Fireface 802, UFX,
