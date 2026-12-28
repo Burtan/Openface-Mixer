@@ -8,6 +8,7 @@ import time
 from array import array
 from pathlib import Path
 
+from . import ucx2
 from .config import CACHE_DIR, N_DEV_CMD
 from .devices import DEFAULT
 from .model import N_IN, N_OUT, N_PLAY, N_SRC
@@ -16,7 +17,7 @@ ENGINE_BINARY = "openface-mixer-engine"
 
 # Must match struct ofm_shm in engine/shm_layout.h
 SHM_MAGIC = 0x584D464F
-SHM_VERSION = 18
+SHM_VERSION = 19
 HDR_SIZE = 64
 HDR_MAGIC, HDR_VERSION, HDR_N_SRC, HDR_N_OUT, HDR_HEARTBEAT, HDR_RATE, HDR_PID = 0, 1, 2, 3, 4, 5, 6
 HDR_HW_STATE, HDR_HW_NODES, HDR_HW_LEVELS, HDR_SINK_LINKED, HDR_DEV_STATUS = 7, 8, 9, 10, 11
@@ -41,7 +42,10 @@ OFF_DESKTOP_LINKS = OFF_CAPTURE_GAIN + N_IN * 2 * 4
 OFF_PANEL = OFF_DESKTOP_LINKS + (DESKTOP_PLAY_WORDS + DESKTOP_CAPTURE_WORDS) * 4
 PANEL = struct.Struct("<18I")       # three outputs, each master and five sends
 OFF_PANEL_ACK = OFF_PANEL + PANEL.size
-SHM_SIZE = OFF_PANEL_ACK + PANEL.size
+OFF_UNIT = OFF_PANEL_ACK + PANEL.size
+UNIT = struct.Struct("<18I")        # ten output pairs' volumes, four inputs' Autoset and gain
+OFF_UNIT_ACK = OFF_UNIT + UNIT.size
+SHM_SIZE = OFF_UNIT_ACK + UNIT.size
 
 # hw_state values (DFU_STATE_* in engine/digiface_usb.h)
 HW_STATES = ("starting", "no-device", "no-access", "busy", "active", "no-nodes", "error",
@@ -144,6 +148,23 @@ class Engine:
         for i, word in changes.items():
             struct.pack_into("<I", self.m, OFF_PANEL_ACK + i * 4, word)
 
+    def unit_changes(self):
+        """What was changed on the unit (UCX II) and isn't in the mix yet, {slot: word}: the
+        value is the word's low half. They are there without the unit or a running engine too,
+        from before this window was opened."""
+        if not self.attach():
+            return {}
+        words = UNIT.unpack_from(self.m, OFF_UNIT)
+        ack = UNIT.unpack_from(self.m, OFF_UNIT_ACK)
+        return {i: word for i, word in enumerate(words) if word != ack[i]}
+
+    def ack_unit(self, changes):
+        """The mix written last has these changes in it (or leaves them out on purpose): from
+        now on the engine goes by the mix again. A control that was moved once more meanwhile
+        has another word, so that change is still to come."""
+        for i, word in changes.items():
+            struct.pack_into("<I", self.m, OFF_UNIT_ACK + i * 4, word)
+
     def _overridden(self, i, gains, out_gains):
         """A newer software edit to this control supersedes a queued turn."""
         pair, control = divmod(i, 6)
@@ -155,9 +176,29 @@ class Engine:
         return any(gains[j] != struct.unpack_from("<f", self.m, OFF_GAIN + 4 * j)[0]
                    for j in (left, right))
 
-    def write_matrix(self, gains, out_gains, *, panel=None):
+    def _edited_unit(self, out_gains=None, cmds=None):
+        """The unit changes still waiting whose control the mix about to be written changes too:
+        a newer edit in the app, which wins. The one that arrives after this look is newer yet
+        and stays."""
+        pending = self.unit_changes() if self.dev.key == "ucx2" else {}
+        edited = {}
+        for i, word in pending.items():
+            if i < ucx2.N_OUT // 2:
+                if out_gains is not None and out_gains[2 * i] != struct.unpack_from(
+                        "<f", self.m, OFF_OUT_GAIN + 4 * 2 * i)[0]:
+                    edited[i] = word
+            elif cmds is not None:
+                register = ucx2.unit_register(i)
+                if any(c >> 16 & 0x7FFF == register and
+                       c != struct.unpack_from("<I", self.m, OFF_DEV_CMD + 4 * k)[0]
+                       for k, c in enumerate(cmds) if c):
+                    edited[i] = word
+        return edited
+
+    def write_matrix(self, gains, out_gains, *, panel=None, follow=False):
         """gains: array('f') of N_OUT * N_SRC, out-major (model.compute_matrix);
-        out_gains: array('f') of N_OUT (model.compute_out_gains)."""
+        out_gains: array('f') of N_OUT (model.compute_out_gains). follow: this write takes in what
+        was changed on the unit (UCX II), so it is no edit of the app's."""
         if self.attach():
             # For a wheel update acknowledge only the events we actually saw.
             # A second turn may already be waiting in the same slot.
@@ -165,16 +206,20 @@ class Engine:
             if panel is None and self.dev.key == "babyfacepro":
                 edits = {i: word for i, word in self.panel_changes().items()
                          if self._overridden(i, gains, out_gains)}
+            unit = {} if follow else self._edited_unit(out_gains=out_gains)
             self.m[OFF_GAIN:OFF_GAIN + len(gains) * 4] = gains.tobytes()
             self.m[OFF_OUT_GAIN:OFF_OUT_GAIN + len(out_gains) * 4] = out_gains.tobytes()
             self.ack_panel(edits)
+            self.ack_unit(unit)
 
-    def write_device(self, block):
+    def write_device(self, block, *, follow=False):
         """block: (configuration word, command slots) from config.device_block(), or None."""
         if block is not None and self.attach():
             config, cmds = block
+            unit = {} if follow else self._edited_unit(cmds=cmds)
             self.m[OFF_DEV_CMD:OFF_DEV_CMD + N_DEV_CMD * 4] = struct.pack(f"<{N_DEV_CMD}I", *cmds)
             self.m[OFF_DEV_CONFIG:OFF_DEV_CONFIG + 4] = struct.pack("<I", config)
+            self.ack_unit(unit)
 
     def write_capture_gain(self, slot, gain):
         if self.attach() and self.pid_alive():

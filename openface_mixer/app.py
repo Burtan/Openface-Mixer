@@ -17,7 +17,10 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_ID, APP_NAME
-from . import arc, babyface_pro, commands, config, control_room, fx, hdspe, osc_remote, recorder, sinks, tray
+from . import (
+    arc, babyface_pro, commands, config, control_room, fx, hdspe, osc_remote, recorder, sinks, tray,
+    ucx2,
+)
 from .channel_settings import ChannelSettings
 from .fx_panels import DynamicsPanel, EqPanel, FxUnitPanel, RoomEqPanel
 from .config import (
@@ -118,8 +121,11 @@ class MainWindow(QMainWindow):
         self._engine_timer = QTimer(self, timeout=self.poll_engine)
         self._hw_timer = QTimer(self, timeout=self.poll_hw)
         self._profile_timer = QTimer(self, timeout=self.poll_profile)
-        if dev.key == "babyfacepro":
-            self._panel_timer = QTimer(self, timeout=self.follow_panel)
+        # changes made on the interface itself, where the engine passes them on
+        self.follow_controls = {"babyfacepro": self.follow_panel,
+                                "ucx2": self.follow_ucx2}.get(dev.key)
+        if self.follow_controls:
+            self._panel_timer = QTimer(self, timeout=self.follow_controls)
 
         central = QWidget()
         outer = QHBoxLayout(central)
@@ -249,8 +255,8 @@ class MainWindow(QMainWindow):
         self.refresh_slots()
         self.ensure_engine()
         self.engine_status = self.engine.status()   # so the tray icon starts out right
-        if dev.key == "babyfacepro":
-            self.follow_panel()
+        if self.follow_controls:
+            self.follow_controls()
             self._panel_timer.start(40)  # the wheel also works while hidden in the tray
         self.push_matrix()
         self.apply_remote_settings()    # also starts the polls a hidden window needs
@@ -2635,7 +2641,11 @@ class MainWindow(QMainWindow):
         self.replace_mix(mix, "Mix reset to default")
 
     # ------------------------------------------------------------------ engine sync and saving
-    def push_matrix(self, *, panel=None):
+    def push_matrix(self, *, panel=None, follow=False):
+        """panel, follow: this takes in changes made on the interface (see Engine.write_matrix)."""
+        extra = {} if panel is None else {"panel": panel}
+        if follow:
+            extra["follow"] = True
         self.remember_send_levels()
         if self.dev.key in UFX_INPUT_DEVICES:
             self.refresh_global_fx_buttons()
@@ -2650,11 +2660,9 @@ class MainWindow(QMainWindow):
             playback_width=self.dev.key in UFX_INPUT_DEVICES),
                                               compute_out_gains(self.st), cue=self.cue)
         self.dev.finish_gains(self.st, gains)
-        if panel is None:
-            self.engine.write_matrix(gains, out_gains)
-        else:
-            self.engine.write_matrix(gains, out_gains, panel=panel)
-        self.engine.write_device(device_block(self.st, self.dev))
+        self.engine.write_matrix(gains, out_gains, **extra)
+        self.engine.write_device(device_block(self.st, self.dev),
+                                 **({"follow": True} if follow else {}))
         if self.dev.family == "hdspe":
             self._limited = hdspe.limited(gains, out_gains, N_SRC)
             self.show_limited()
@@ -2993,6 +3001,8 @@ class MainWindow(QMainWindow):
             self._engine_due = 0.0
             self.pace_timers()
         if s is not None and not self._engine_up:
+            if self.follow_controls:
+                self.follow_controls()  # first what was changed on the interface meanwhile
             self.push_matrix()          # a (re)started engine: the mix as it is now
             self.sync_capture_gains()
         self._engine_up = s is not None
@@ -3046,6 +3056,19 @@ class MainWindow(QMainWindow):
             self.push_matrix(panel=pending)
         else:
             self.engine.ack_panel(pending)
+
+    def follow_ucx2(self):
+        pending = self.engine.unit_changes()
+        if not pending:
+            return
+        if ucx2.take_unit_changes(self.st, {i: word & 0xffff for i, word in pending.items()}):
+            self.sync_strips()
+            self.refresh_settings_buttons()
+            for popup in self.findChildren(ChannelSettings):
+                popup.refresh_from_unit()
+        # also without a change: the engine then takes the mix's value for the unit's again
+        self.push_matrix(follow=True)
+        self.engine.ack_unit(pending)
 
     def follow_unit(self, status):
         """A FireWire Fireface's configuration is write only and holds the clock source. Until
@@ -3172,7 +3195,7 @@ class MainWindow(QMainWindow):
         self.mackie.stop()
         if self._scale_reopen:
             self._scale_prepared = True
-            if self.dev.key == "babyfacepro":
+            if self.follow_controls:
                 self._panel_timer.stop()
             for timer in (self._save_timer, self._start_timer, self._meter_timer,
                           self._engine_timer, self._hw_timer, self._profile_timer):
