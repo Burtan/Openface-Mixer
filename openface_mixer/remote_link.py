@@ -12,15 +12,19 @@ import threading
 import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtNetwork import QHostAddress, QNetworkInterface, QUdpSocket
+from PySide6.QtNetwork import QHostAddress
 from PySide6.QtWidgets import QCheckBox, QGridLayout, QLabel, QLineEdit
 
 from . import osc_paged, osc_remote, tray
 from .config import load_ui, save_ui
 from .osc_remote import remote_settings  # noqa: F401  (MainWindow imports it from here)
+from .osc_transport import OscTransport
 from .settings_panel import CYAN, OFF, RED, ClickOnlySpinBox, WideList, light
 from .theme import Section, key_label
 
+READ_MS = 12              # batch control changes before refreshing the mixer
+MAX_MESSAGES = 128
+READ_BUDGET_S = 0.004
 CLIENT_TIMEOUT_S = 60
 IDLE_VIEWS = 32           # remember navigation without continuing to send to inactive clients
 PUBLISH_MS = 150          # how often changes are sent
@@ -56,6 +60,7 @@ class RemoteLink(QObject):
     state requests through send_state() and publishes its changes with publish()."""
     received = Signal(str, list)
     paged_result = Signal(object)
+    batch_finished = Signal()
     status_changed = Signal(str)
     _looked_up = Signal(str, int, object)  # a host name's lookup has finished on its thread
 
@@ -71,6 +76,9 @@ class RemoteLink(QObject):
         self.idle_views = {}
         self.target_page = None            # bank shown on a separate outgoing port
         self.sock = None
+        self.dispatching = False
+        self._pending = None
+        self._read_timer = QTimer(self, interval=READ_MS, timeout=self._read)
         self.clients = {}                  # (address, port) -> time of last packet
         self.target = None                 # (address, port) everything is also sent to
         self.target_error = None           # the Send to host, if it could not be resolved
@@ -100,25 +108,27 @@ class RemoteLink(QObject):
     # ---- socket
     def start(self, port, address=QHostAddress.AnyIPv4):
         self.stop()
-        self.sock = QUdpSocket(self)
-        if not self.sock.bind(QHostAddress(address), port):
-            err = self.sock.errorString()
-            self.sock = None
+        try:
+            self.sock = OscTransport(QHostAddress(address).toString(), port)
+        except OSError as err:
             self._set_status(f"error: port {port}: {err}")
             return False
-        self.sock.readyRead.connect(self._read)
+        self.destroyed.connect(self.sock.close)
+        self._read_timer.start()
         self.sent = {}
         self._publish_timer.start()
         self._level_timer.start()
-        self._set_status(f"listening on UDP {self.sock.localPort()}")
+        self._set_status(f"listening on UDP {self.sock.port}")
         return True
 
     def stop(self):
+        self._read_timer.stop()
+        self._pending = None
         self._publish_timer.stop()
         self._level_timer.stop()
         if self.sock is not None:
+            self.destroyed.disconnect(self.sock.close)
             self.sock.close()
-            self.sock.deleteLater()
             self.sock = None
         self.clients.clear()
         self.pages.clear()
@@ -133,36 +143,51 @@ class RemoteLink(QObject):
         self.status_changed.emit(s)
 
     def _read(self):
-        while self.sock is not None and self.sock.hasPendingDatagrams():
-            dg = self.sock.receiveDatagram()
-            key = (dg.senderAddress().toString(), dg.senderPort())
-            try:
-                msgs = osc_remote.decode(bytes(dg.data()))
-            except ValueError:
-                continue
-            new = key not in self.clients and key not in self.pages
-            page = None
-            for address, args in msgs:
+        """Apply commands in order, yielding to Qt even partway through a large bundle."""
+        sock = self.sock
+        if self.dispatching or not sock or not (self._pending or sock.incoming):
+            return
+        self.dispatching = True
+        deadline = time.monotonic() + READ_BUDGET_S
+        try:
+            for _ in range(MAX_MESSAGES):
+                if self._pending is None:
+                    if not sock.incoming:
+                        break
+                    self._pending = sock.incoming.popleft()
+                key, messages = self._pending
+                address, args = messages.popleft()
+                if not messages:
+                    self._pending = None
+                new = key not in self.clients and key not in self.pages
                 if osc_paged.paged(address):
-                    if not self.paged_on:
-                        continue
-                    page = self._page_client(key)
-                    result = page.view.apply(*self.context(), address, args)
-                    if result.kind != "ignored":
-                        self.paged_result.emit(result)
+                    if self.paged_on:
+                        page = self._page_client(key)
+                        result = page.view.apply(*self.context(), address, args)
+                        if result.kind != "ignored":
+                            self.paged_result.emit(result)
                 elif self.global_on:
                     self.clients[key] = time.monotonic()
                     self.received.emit(address, args)
                     if address.startswith("/send"):
                         self.send_state((address, args), key)
-            if new and (key in self.clients or key in self.pages):
-                self._set_status(self._client_text())
-            if page is not None and page.view.refresh:
-                self._publish_page(page, self._page_addresses(key, page))
+                if self.sock is not sock:
+                    break
+                if new and (key in self.clients or key in self.pages):
+                    self._set_status(self._client_text())
+                if not messages:
+                    page = self.pages.get(key)
+                    if page and page.view.refresh:
+                        self._publish_page(page, self._page_addresses(key, page))
+                if time.monotonic() >= deadline:
+                    break
+        finally:
+            self.dispatching = False
+            self.batch_finished.emit()
 
     def _client_text(self):
         n = len(self.clients.keys() | self.pages.keys())
-        port = self.sock.localPort() if self.sock else 0
+        port = self.sock.port if self.sock else 0
         return f"listening on UDP {port} · {n} controller{'s' if n != 1 else ''}"
 
     def set_target(self, host, port):
@@ -263,23 +288,15 @@ class RemoteLink(QObject):
                 self.target_page = PagedClient(osc_paged.View(self.bank_size))
             yield self.target_page, [self.target]
 
-    def _send(self, packets, clients):
-        if self.sock is None:
-            return
-        for host, port in clients:
-            addr = QHostAddress(host)
-            # Never interpret our own feedback as button presses or fader moves.
-            if port == self.sock.localPort() and (addr.isLoopback() or addr.isNull()
-                    or addr == QHostAddress.AnyIPv4 or addr in QNetworkInterface.allAddresses()):
-                continue
-            for p in packets:
-                self.sock.writeDatagram(p, addr, port)
+    def _send(self, values, clients):
+        if self.sock is not None:
+            self.sock.send(values, clients)
 
     # ---- state
     def send_state(self, request, client):
         """Answer a /sendall, /sendstate, /sendsubmix or /sendchan request from one client."""
         values = osc_remote.select(self.snapshot(), request)
-        self._send(osc_remote.encode_bundles(osc_remote.messages(values)), [client])
+        self._send(values, [client])
 
     def _publish_page(self, page, targets):
         state = page.view.snapshot(*self.context())
@@ -290,7 +307,7 @@ class RemoteLink(QObject):
         diff = osc_remote.changes(page.sent, state)
         page.sent = state
         if diff:
-            self._send(osc_remote.encode_bundles(osc_remote.messages(diff)), targets)
+            self._send(diff, targets)
 
     def publish(self):
         """Send what changed since the last call to every connected controller. With nobody to
@@ -304,7 +321,7 @@ class RemoteLink(QObject):
         diff = osc_remote.changes(self.sent, snap)
         self.sent = snap
         if diff:
-            self._send(osc_remote.encode_bundles(osc_remote.messages(diff)), targets)
+            self._send(diff, targets)
 
     def wants_levels(self):
         """True while peak levels go out to someone: the window keeps reading the meters for
@@ -332,7 +349,7 @@ class RemoteLink(QObject):
                 diff = osc_remote.changes(page.levels, state)
                 page.levels = state
                 if diff:
-                    self._send(osc_remote.encode_bundles(osc_remote.messages(diff)), addresses)
+                    self._send(diff, addresses)
         out = {}
         for a, db in self._levels.items():
             if abs(db - self._levels_sent.get(a, 1e9)) >= LEVEL_STEP_DB:
@@ -340,7 +357,7 @@ class RemoteLink(QObject):
                 self._levels_sent[a] = db
         self._levels.clear()
         if out and targets:
-            self._send(osc_remote.encode_bundles(osc_remote.messages(out)), targets)
+            self._send(out, targets)
 
 
 class RemotePanel(Section):

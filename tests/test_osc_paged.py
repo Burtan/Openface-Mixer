@@ -1,8 +1,10 @@
 """Banked TotalMix FX control and feedback, including simultaneous UDP clients."""
 import os
 import socket
+import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from openface_mixer import config, model, osc_paged, osc_remote as osc
 from openface_mixer.devices import DEVICES
@@ -224,7 +226,7 @@ class DualProtocolTest(unittest.TestCase):
         self.addCleanup(self.link.stop)
         self.link._publish_timer.stop()
         self.link._level_timer.stop()
-        self.address = ("127.0.0.1", self.link.sock.localPort())
+        self.address = ("127.0.0.1", self.link.sock.port)
         self.first, self.second, self.absolute = (self.client() for _ in range(3))
 
     def client(self):
@@ -236,14 +238,23 @@ class DualProtocolTest(unittest.TestCase):
 
     def send(self, sock, *commands):
         messages = [osc.encode_message(a, *args) for a, *args in commands]
-        sock.sendto(osc.encode_bundles(messages)[0], self.address)
-        deadline = time.monotonic() + 1
-        while not self.link.sock.hasPendingDatagrams() and time.monotonic() < deadline:
+        done = threading.Event()
+        self.link.batch_finished.connect(done.set)
+        try:
+            sock.sendto(osc.encode_bundles(messages)[0], self.address)
+            self.wait(lambda: done.is_set() and self.link._pending is None)
+        finally:
+            self.link.batch_finished.disconnect(done.set)
+
+    def wait(self, done):
+        deadline = time.monotonic() + 2
+        while not done() and time.monotonic() < deadline:
+            self.app.processEvents()
             time.sleep(0.001)
-        self.assertTrue(self.link.sock.hasPendingDatagrams())
-        self.link._read()
+        self.assertTrue(done())
 
     def read(self, sock):
+        self.wait(lambda: not self.link.sock.outgoing.unfinished_tasks)
         out = {}
         while True:
             try:
@@ -326,7 +337,59 @@ class DualProtocolTest(unittest.TestCase):
     def test_no_feedback_loop(self):
         self.link.set_target(*self.address)
         self.link.publish()
-        self.assertFalse(self.link.sock.hasPendingDatagrams())
+        self.wait(lambda: not self.link.sock.outgoing.unfinished_tasks)
+        self.assertFalse(self.link.sock.incoming)
+        self.assertFalse(self.link.clients)
+
+    def test_worker_handles_codec_while_qt_owns_mixer(self):
+        decoded, encoded, applied = [], [], []
+        decode, messages = osc.decode, osc.messages
+
+        def receive(*args):
+            decoded.append(threading.current_thread())
+            return decode(*args)
+
+        def reply(values):
+            encoded.append(threading.current_thread())
+            return messages(values)
+
+        self.link.received.connect(lambda *_: applied.append(threading.current_thread()))
+        with patch.object(osc, "decode", receive), patch.object(osc, "messages", reply):
+            self.send(self.first, ("/output/0/mute", 1), ("/sendstate",))
+            self.wait(lambda: not self.link.sock.outgoing.unfinished_tasks)
+        self.assertTrue(decoded and encoded)
+        self.assertEqual(set(decoded + encoded), {self.link.sock.thread})
+        self.assertEqual(applied, [threading.current_thread()] * 2)
+
+    def test_a_big_bundle_yields_and_preserves_order(self):
+        from openface_mixer.remote_link import MAX_MESSAGES
+        received, batches = [], []
+        self.link.received.connect(lambda a, args: received.append(args[0]))
+        self.link.batch_finished.connect(lambda: batches.append(len(received)))
+        messages = [osc.encode_message("/test", i) for i in range(500)]
+        self.first.sendto(osc.encode_bundles(messages, 65507)[0], self.address)
+        self.wait(lambda: len(received) == len(messages))
+        self.assertEqual(received, list(range(500)))
+        self.assertGreater(len(batches), 1)
+        self.assertLessEqual(max(b - a for a, b in zip([0] + batches, batches)), MAX_MESSAGES)
+
+    def test_malformed_packet_does_not_stop_the_worker(self):
+        self.first.sendto(b"not OSC", self.address)
+        self.send(self.first, ("/output/0/mute", 1))
+        self.assertTrue(self.st["out"][0]["mute"])
+        self.assertTrue(self.link.sock.thread.is_alive())
+
+    def test_restart_discards_queued_commands_and_releases_port(self):
+        from PySide6.QtNetwork import QHostAddress
+        old = self.link.sock
+        self.link._read_timer.stop()
+        self.first.sendto(osc.encode_message("/output/0/mute", 1), self.address)
+        self.wait(lambda: old.incoming)
+        self.assertTrue(self.link.start(old.port, QHostAddress.LocalHost))
+        self.assertFalse(old.thread.is_alive())
+        self.send(self.first, ("/output/2/mute", 1))
+        self.assertFalse(self.st["out"][0]["mute"])
+        self.assertTrue(self.st["out"][1]["mute"])
 
     def test_idle_controller_resumes_the_same_mix(self):
         self.send(self.first, ("/1/busPlayback", 1), ("/setSubmix", 2))
@@ -341,9 +404,32 @@ class DualProtocolTest(unittest.TestCase):
 class RemoteWindowTest(WindowCase):
     device = "ucx2"
 
+    def test_fader_burst_shares_matrix_writes_and_allows_ui_events(self):
+        from PySide6.QtCore import QTimer
+        from PySide6.QtNetwork import QHostAddress
+        link = self.w.remote
+        link.set_modes(True, True, 8)
+        self.assertTrue(link.start(0, QHostAddress.LocalHost))
+        self.addCleanup(link.stop)
+        messages = [osc.encode_message("/output/0/volume", -i / 10) for i in range(400)]
+        ticks = []
+        timer = QTimer(interval=2, timeout=lambda: ticks.append(self.w.st["out"][0]["gain"]))
+        timer.start()
+        self.addCleanup(timer.stop)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client, patch.object(
+                self.w, "push_matrix", wraps=self.w.push_matrix) as push:
+            client.sendto(osc.encode_bundles(messages, 65507)[0], ("127.0.0.1", link.sock.port))
+            deadline = time.monotonic() + 3
+            while self.w.st["out"][0]["gain"] != -39.9 and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.001)
+            self.assertEqual(self.w.st["out"][0]["gain"], -39.9)
+            self.assertTrue(any(gain is not None and -39.9 < gain < 0 for gain in ticks))
+            self.assertGreater(push.call_count, 0)
+            self.assertLess(push.call_count, len(messages) // 2)
+
     def test_switches_share_socket_and_refresh_open_panels(self):
         from PySide6.QtNetwork import QHostAddress
-        from unittest.mock import patch
         panel, link = self.w.remote_panel, self.w.remote
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
             probe.bind(("127.0.0.1", 0))
@@ -363,7 +449,10 @@ class RemoteWindowTest(WindowCase):
                 "/output/0/mute", "/3/reverbEnable", "/4/reqEnable", "/4/reqGain1")]
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
                 client.sendto(osc.encode_bundles(messages)[0], ("127.0.0.1", panel.port.value()))
-                self.settle()
+                deadline = time.monotonic() + 2
+                while self.w.fx_panels["room", "out:0"].knobs["g1"].value != 20 and time.monotonic() < deadline:
+                    self.settle()
+                    time.sleep(0.001)
             self.assertTrue(self.w.row_out.strips[0].mute.isChecked())
             self.assertTrue(self.w.fx_panels["unit", ""].rv_on.isChecked())
             room = self.w.fx_panels["room", "out:0"]

@@ -215,6 +215,8 @@ class MainWindow(QMainWindow):
         self.settings.add_section(self.mackie)
         self.remote = RemoteLink(self.remote_snapshot, self,
                                  context=lambda: (self.st, self.dev, self.mode, self.cue))
+        self._remote_updates = set()
+        self.remote.batch_finished.connect(self.flush_remote_updates)
         self.remote.paged_result.connect(self.remote_result)
         self.remote.received.connect(self.remote_message)
         self.remote.status_changed.connect(
@@ -2929,7 +2931,7 @@ class MainWindow(QMainWindow):
         self.remote.set_modes(r["enabled"], r["paged"], r["bank_size"])
         self.remote.levels_on = r["levels"]
         self.remote.set_target(r["host"], r["out_port"])
-        port = self.remote.sock.localPort() if self.remote.sock else None
+        port = self.remote.sock.port if self.remote.sock else None
         if not (r["enabled"] or r["paged"]):
             self.remote.stop()
         elif port != r["port"]:
@@ -2947,16 +2949,15 @@ class MainWindow(QMainWindow):
 
     def remote_result(self, res):
         """Both OSC dialects use the same mixer, preset bank and controls."""
-        if res.kind == "changed":
-            for kind in ("in", "play"):
-                self.solo_as_shown(kind)        # a remote can't solo what is hidden here
-            if res.selected is not None and res.selected != self.submix.currentData():
-                self.select_out(res.selected, by_pair=True, reset_strips=True)
-            self.sync_strips()
-            self.push_matrix()
-        elif res.kind == "pan":
-            self.refresh_sends(res.value)
-            self.push_matrix()
+        if res.kind in ("changed", "pan", "hardware", "fx"):
+            if res.kind == "changed":
+                for kind in ("in", "play"):
+                    self.solo_as_shown(kind)    # a remote can't solo what is hidden here
+                if res.selected is not None and res.selected != self.submix.currentData():
+                    self.select_out(res.selected, by_pair=True, reset_strips=True)
+            self._remote_updates.add(res.value if res.kind == "pan" else res.kind)
+            if not self.remote.dispatching:
+                self.flush_remote_updates()
         elif res.kind == "cue":
             self.set_cue(*res.value)
         elif res.kind == "mainRecall":
@@ -2969,12 +2970,6 @@ class MainWindow(QMainWindow):
             self.toggle_global_solos(not any_solo(self.st))
         elif res.kind == "group":
             self.toggle_group(*res.value)
-        elif res.kind == "hardware":
-            self.fx_changed()
-        elif res.kind == "fx":
-            for panel in self.fx_panels.values():
-                panel.refresh()
-            self.fx_changed()
         elif res.kind == "stereo":
             self.toggle_stereo(*res.value)
         elif res.kind == "recall":
@@ -2986,6 +2981,24 @@ class MainWindow(QMainWindow):
             self.st["active_slot"] = i
             self.refresh_slots()
             self.schedule_save()
+
+    def flush_remote_updates(self):
+        """Refresh widgets and write one matrix for a burst of fader or effect changes."""
+        updates, self._remote_updates = self._remote_updates, set()
+        if not updates:
+            return
+        if "changed" in updates:
+            self.sync_strips()
+        for kind in ("in", "play"):
+            if kind in updates:
+                self.refresh_sends(kind)
+        if "fx" in updates:
+            for panel in self.fx_panels.values():
+                panel.refresh()
+        if "fx" in updates or "hardware" in updates:
+            self.fx_changed()
+        else:
+            self.push_matrix()
 
     def sync_strips(self):
         """Show the model's faders, mutes and solos on the strips (after a remote change)."""

@@ -161,7 +161,8 @@ app.MainWindow
  ├─ settings_panel  hardware.Hardware (amixer)  /  hardware.pw_digiface_card (pactl)
  │                  hardware.pw_clock, set_pw_clock (pw-metadata: PipeWire's rate and buffer)
  ├─ sinks.py        named duplex Desktop Audio device configuration (no Qt)
- ├─ remote_link.py  RemoteLink (shared UDP socket and feedback for both OSC modes)
+ ├─ remote_link.py  RemoteLink (controllers and feedback for both OSC modes)
+ │  ├─ osc_transport.py   UDP and OSC codec worker
  │  ├─ osc_remote.py   OSC codec, fader curve and Global OSC
  │  └─ osc_paged.py    bank, page and submix per sender ⇄ osc_effects.py (channel and FX controls)
  ├─ mackie_link.py  optional ALSA MIDI bridge ⇄ mackie.py (surface focus and fader pickup)
@@ -275,6 +276,12 @@ app.MainWindow
    has just come up, and the name of the Send to host is looked up on a thread
    (`RemoteLink.set_target`).
 6. Selecting another output pair re-pushes the matrix while anything is soloed.
+
+While OSC is enabled, one worker receives and decodes UDP packets and encodes and sends
+feedback. Bounded queues limit the backlog in both directions. Every 12 ms the GUI thread
+applies queued commands in order, yielding after 128 messages or 4 ms, even inside a bundle.
+It refreshes strips and writes the resulting fader changes to the engine once per batch.
+Only the GUI thread accesses the live mixer state and controller views.
 
 The experimental Mackie bridge runs in the window, not the C engine, and is off on launch.
 It exposes separate surface-facing and DAW-facing virtual MIDI ports. Hardware focus edits
