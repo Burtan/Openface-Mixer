@@ -1048,9 +1048,10 @@ effects* / *Paste effects* to reuse settings.
   their strips; see [AIO, AIO Pro and AES](#aio-aio-pro-and-aes).
 - Meters come from the interface itself: inputs, playback and hardware outputs (post mix).
 - Solo has no PFL / live mode or exclusive mode yet. The Digiface has no EQ, dynamics or reverb.
-- The network remote is checked against TotalMix FX's published OSC addresses and a Q-SYS plugin,
-  not against TotalMix itself; controllers that only speak TotalMix's older bank-based OSC
-  (before version 2.1) are not supported.
+- The network remote supports Global OSC and the older paged OSC on one UDP port. Paged OSC
+  has been checked against RME's address table and TouchOSC layouts with local UDP tests.
+  Testing with a physical TouchOSC controller is still pending. See the
+  [supported controls](../README.md#network-remote-osc).
 - The ARC USB footswitch is not supported.
 
 ### Interfaces not supported yet

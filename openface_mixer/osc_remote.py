@@ -31,6 +31,7 @@ from .model import NEG_INF, any_solo, display_name, strip_channels, strip_key, s
 
 DEFAULT_PORT = 7001        # TotalMix's default "Port incoming"
 DEFAULT_OUT_PORT = 9001    # TotalMix's default "Port outgoing"
+BANK_SIZES = (4, 8, 11, 12, 16, 24, 32, 48)   # 11 for RME's TemplateOscPro4_11
 PORTS = {"port": range(1024, 65536), "out_port": range(1, 65536)}   # what the settings offer
 LEVEL_FLOOR_DB = -90.0
 
@@ -56,11 +57,14 @@ def remote_settings(st):
     r = st.get("remote")
     if not isinstance(r, dict):
         r = st["remote"] = {}
-    for k, default in (("enabled", False), ("port", DEFAULT_PORT), ("host", ""),
+    for k, default in (("enabled", False), ("paged", False), ("bank_size", 8),
+                       ("port", DEFAULT_PORT), ("host", ""),
                        ("out_port", DEFAULT_OUT_PORT), ("levels", True)):
         v = r.get(k)                    # missing, or damaged in the state file
         if type(v) is not type(default) or (k in PORTS and v not in PORTS[k]):
             r[k] = default
+    if r["bank_size"] not in BANK_SIZES:
+        r["bank_size"] = 8
     return r
 
 
@@ -203,7 +207,7 @@ def _source_label(st, dev, kind, c, mode, stereo):
     k = "out" if kind == "play" else kind      # playback n is named like output n
     c = c - c % 2 if stereo else c
     standard = dev.pair_label(k, c, mode) if stereo else dev.chan_label(k, c, mode)
-    return display_name(st, strip_key(kind, c), standard)
+    return display_name(st, strip_key(kind, c // 2 if kind == "out" else c), standard)
 
 
 def _linked(st, kind, c, present):
@@ -234,8 +238,7 @@ def snapshot(st, dev, mode, filled_slots, hw_active):
                 s[f"/mix/{seg}/{c}/{2 * p}/solo"] = solo
     for c in out_chans:
         o = st["out"][c // 2]
-        s[f"/output/{c}/name"] = display_name(st, strip_key("out", c // 2),
-                                              dev.pair_label("out", c - c % 2, mode))
+        s[f"/output/{c}/name"] = _source_label(st, dev, "out", c, mode, True)
         s[f"/output/{c}/stereo"] = 1.0
         s[f"/output/{c}/color"] = 1.0
         s[f"/output/{c}/mute"] = 1.0 if o["mute"] else 0.0

@@ -34,7 +34,7 @@ from .matrix_view import MatrixView
 from .mackie_link import MackiePanel
 from .model import (
     CONTROL_ROOM_VIEW, N_GROUPS, N_IN, N_SLOTS, N_SRC, NEG_INF,
-    any_solo, apply_layout, apply_mix, clear_sends, clear_sends_outside, compute_matrix,
+    any_mute, any_solo, apply_layout, apply_mix, clear_sends, clear_sends_outside, compute_matrix,
     compute_out_gains, copy_mix, copy_sends, default_state,
     db2lin, display_name, extract_layout, extract_mix, fader_db, get_strip_db, group_follow, group_members,
     mute_group, parse_key, paste_mix, paste_sends, remove_mirror, set_mirror, set_mute_group,
@@ -213,7 +213,9 @@ class MainWindow(QMainWindow):
         self.settings.add_window_row(self.remote_panel.tray_label, self.remote_panel.tray_mode)
         self.mackie = MackiePanel(self.mackie_values, self.mackie_move, self)
         self.settings.add_section(self.mackie)
-        self.remote = RemoteLink(self.remote_snapshot, self)
+        self.remote = RemoteLink(self.remote_snapshot, self,
+                                 context=lambda: (self.st, self.dev, self.mode, self.cue))
+        self.remote.paged_result.connect(self.remote_result)
         self.remote.received.connect(self.remote_message)
         self.remote.status_changed.connect(
             lambda st: self.remote_panel.set_status(st, self.remote.target_error))
@@ -1736,9 +1738,7 @@ class MainWindow(QMainWindow):
                               f"{name}: hardware state unknown until set")
 
     def refresh_global_mute_solo(self):
-        muted = (any(any(values) for values in self.st["mute"].values())
-                 or any(out["mute"] for out in self.st["out"])
-                 or any(group["on"] for group in self.st["mute_groups"]))
+        muted = any_mute(self.st)
         for button, active, saved in ((self.settings.mutes_toggle, muted, self._global_mutes),
                                       (self.settings.solos_toggle, any_solo(self.st),
                                        self._global_solos)):
@@ -2926,10 +2926,11 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ network remote (OSC)
     def apply_remote_settings(self):
         r = remote_settings(self.st)
+        self.remote.set_modes(r["enabled"], r["paged"], r["bank_size"])
         self.remote.levels_on = r["levels"]
         self.remote.set_target(r["host"], r["out_port"])
         port = self.remote.sock.localPort() if self.remote.sock else None
-        if not r["enabled"]:
+        if not (r["enabled"] or r["paged"]):
             self.remote.stop()
         elif port != r["port"]:
             self.remote.start(r["port"])
@@ -2942,7 +2943,10 @@ class MainWindow(QMainWindow):
 
     def remote_message(self, address, args):
         """A controller on the network changed something (osc_remote.apply says what)."""
-        res = osc_remote.apply(self.st, self.dev, self.mode, address, args)
+        self.remote_result(osc_remote.apply(self.st, self.dev, self.mode, address, args))
+
+    def remote_result(self, res):
+        """Both OSC dialects use the same mixer, preset bank and controls."""
         if res.kind == "changed":
             for kind in ("in", "play"):
                 self.solo_as_shown(kind)        # a remote can't solo what is hidden here
@@ -2950,6 +2954,27 @@ class MainWindow(QMainWindow):
                 self.select_out(res.selected, by_pair=True, reset_strips=True)
             self.sync_strips()
             self.push_matrix()
+        elif res.kind == "pan":
+            self.refresh_sends(res.value)
+            self.push_matrix()
+        elif res.kind == "cue":
+            self.set_cue(*res.value)
+        elif res.kind == "mainRecall":
+            self.recall_main()
+        elif res.kind == "trim":
+            self.trim_btn.toggle()
+        elif res.kind == "globalMute":
+            self.toggle_global_mutes(not any_mute(self.st))
+        elif res.kind == "globalSolo":
+            self.toggle_global_solos(not any_solo(self.st))
+        elif res.kind == "group":
+            self.toggle_group(*res.value)
+        elif res.kind == "hardware":
+            self.fx_changed()
+        elif res.kind == "fx":
+            for panel in self.fx_panels.values():
+                panel.refresh()
+            self.fx_changed()
         elif res.kind == "stereo":
             self.toggle_stereo(*res.value)
         elif res.kind == "recall":

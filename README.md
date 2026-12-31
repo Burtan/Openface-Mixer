@@ -401,16 +401,42 @@ This first prototype has not been validated against physical Mackie hardware or 
 
 ### Network remote (OSC)
 
-Openface Mixer can be controlled over the network by anything that speaks TotalMix FX's
-**Global OSC** (TotalMix FX 2.1 and later): a Q-SYS or Crestron plugin, Bitfocus Companion, a
-Stream Deck, TouchOSC. Tick **Allow OSC control** on the **Remote Control** tab of the settings and
-point the controller at this computer's IP address and the UDP port shown there (7001, the
-TotalMix default). Replies go back to the address and port each controller sends from; a
-controller that listens on a port of its own (TouchOSC, or anything set up for TotalMix's "Port
-outgoing") also gets everything at the **Send to** host and **Port out** (9001, the TotalMix
-default).
+On the **Remote Control** tab of the settings, enable **Global OSC**, **Paged OSC** or both.
+Point your controllers at this computer's IP address and the same **UDP port** (7001 by
+default). Openface Mixer recognizes the address format of each message. Replies go back to
+the address and port each controller sends from.
 
-What a controller can do, with TotalMix's addresses and zero-based channel numbers:
+#### Paged OSC (TouchOSC)
+
+For [RME's TouchOSC layouts](https://www.rme-audio.de/downloads/tosc_tm_ipad_template.zip),
+start with **Bank size** set to **8**. Set **Send to** to the tablet's IP address and **Port out**
+to TouchOSC's receive port (9001 by default in Openface Mixer). This destination also receives
+updates while the controller is idle. **Send peak levels** applies to both OSC modes.
+
+Each paged controller has its own bus, bank and submix. The first fader is slot 1, and a
+stereo strip takes one slot. Switching pages sends that page's controls and labels again.
+
+| Page | Controls | Example addresses |
+| --- | --- | --- |
+| 1 · Mixer | Bus, bank, sends, pan, mute, solo, cue, Control Room and meters | `/1/busPlayback`, `/1/bank+`, `/1/volume1`, `/1/mute/1/1`, `/1/mastervolume` |
+| 2 · Channel | Select a strip, adjust its mix, gain and supported effects | `/2/track+`, `/2/volume`, `/2/eqEnable`, `/2/eqFreq1` |
+| 3 · Effects and groups | Reverb, echo, snapshot recall and groups | `/3/reverbEnable`, `/3/snapshots/8/1` (slot 1), `/3/muteGroups/4/1` (group 1) |
+| 4 · Room EQ | Output, left and right selection, delay and EQ on supported devices | `/4/track+`, `/4/leftChannel`, `/4/reqGain1` |
+
+On the output bus, select a submix with the solo button above its fader. You can also send
+`/setSubmix` or `/setBankStart` with a zero-based physical channel number, or `/setOffsetInBank`
+with a zero-based fader offset. For example, on a Babyface Pro FS, send `/setSubmix 2`,
+`/1/busPlayback 1` and `/1/volume1 0.5` to move the first playback send to the phones submix
+to halfway up the fader. The reply includes its level in dB at `/1/volume1Val`.
+
+The available controls depend on the device. Some entries in
+[RME's OSC table](https://www.rme-audio.de/downloads/osc_table_totalmix_new.zip) are
+unsupported, including phantom power, output balance, DuRec, undo/redo and Quick Workspaces.
+
+#### Global OSC
+
+TotalMix FX 2.1 and later also support absolute addresses with zero-based channel numbers,
+used by controllers such as Q-SYS, Bitfocus Companion and Stream Deck.
 
 | Address | What it does |
 | --- | --- |
@@ -427,8 +453,8 @@ What a controller can do, with TotalMix's addresses and zero-based channel numbe
 
 Openface Mixer sends names, link state, faders, mutes, solos, the Control Room switches, the lit
 preset and (unless switched off) peak levels in dB to `/level/in|pb|out/<ch>`, whenever they
-change. Writing to either channel of a linked pair changes both. Phase, EQ, dynamics and
-TotalMix's global mute have no equivalent and are ignored.
+change. Writing to either channel of a linked pair changes both. Global OSC ignores phase,
+EQ, dynamics and global mute.
 
 Anyone who can reach the port can change the mix while the remote is on, so only turn it on in
 a network you trust. The remote works only while Openface Mixer is running. You can start the

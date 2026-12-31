@@ -5,6 +5,9 @@ installed from **Updates** in the settings (see the [README](README.md#updates))
 
 ## Unreleased
 
+- **Paged OSC** lets older TotalMix FX controllers such as RME's TouchOSC layouts use
+  banks of faders. You can run it alongside Global OSC on the same UDP port. Enable either
+  or both in **Remote Control**.
 - **Fireface UCX II, after a test on a real unit** (#90, thanks to cupakm):
   - Settings no longer get lost at connect. They were sent faster than the unit takes them, so an
     output could stay muted or keep its old volume. The Fireface 802 over USB and the UFX models

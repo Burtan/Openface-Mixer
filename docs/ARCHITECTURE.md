@@ -161,7 +161,9 @@ app.MainWindow
  ├─ settings_panel  hardware.Hardware (amixer)  /  hardware.pw_digiface_card (pactl)
  │                  hardware.pw_clock, set_pw_clock (pw-metadata: PipeWire's rate and buffer)
  ├─ sinks.py        named duplex Desktop Audio device configuration (no Qt)
- ├─ remote_link.py  RemoteLink (UDP socket) ⇄ osc_remote.py (TotalMix Global OSC, no Qt)
+ ├─ remote_link.py  RemoteLink (shared UDP socket and feedback for both OSC modes)
+ │  ├─ osc_remote.py   OSC codec, fader curve and Global OSC
+ │  └─ osc_paged.py    bank, page and submix per sender ⇄ osc_effects.py (channel and FX controls)
  ├─ mackie_link.py  optional ALSA MIDI bridge ⇄ mackie.py (surface focus and fader pickup)
  ├─ commands.py     lines a second start sends on the window's local socket (app.serve)
  ├─ tray_icon.py    Tray (QSystemTrayIcon) ⇄ tray.py (when it shows, menu, state; no Qt)

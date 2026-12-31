@@ -402,6 +402,11 @@ def upgrade_state(st, selected=N_PAIRS - 1, strict=False):
     return st
 
 
+def any_mute(st):
+    return (any(any(row) for row in st["mute"].values()) or
+            any(o["mute"] for o in st["out"]) or any(g["on"] for g in st["mute_groups"]))
+
+
 def any_solo(st):
     return any(st["solo"]["in"]) or any(st["solo"]["play"])
 

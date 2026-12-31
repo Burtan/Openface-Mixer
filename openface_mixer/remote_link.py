@@ -12,19 +12,32 @@ import threading
 import time
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtNetwork import QHostAddress, QUdpSocket
+from PySide6.QtNetwork import QHostAddress, QNetworkInterface, QUdpSocket
 from PySide6.QtWidgets import QCheckBox, QGridLayout, QLabel, QLineEdit
 
-from . import osc_remote, tray
+from . import osc_paged, osc_remote, tray
 from .config import load_ui, save_ui
 from .osc_remote import remote_settings  # noqa: F401  (MainWindow imports it from here)
 from .settings_panel import CYAN, OFF, RED, ClickOnlySpinBox, WideList, light
 from .theme import Section, key_label
 
 CLIENT_TIMEOUT_S = 60
+IDLE_VIEWS = 32           # remember navigation without continuing to send to inactive clients
 PUBLISH_MS = 150          # how often changes are sent
 LEVEL_MS = 100            # how often peak levels are sent (10 per second, like TotalMix)
 LEVEL_STEP_DB = 0.5       # a level is resent once it moved this much
+
+
+class PagedClient:
+    """One controller's navigation and feedback, independent of every other bank."""
+    def __init__(self, view):
+        self.view = view
+        self.view.refresh = True
+        self.seen = time.monotonic()
+        self.sent = {}
+        self.levels = {}
+
+
 def resolve_target(host, port, lookup=True):
     """(address text, port) for the Send to host, or None if it is empty or unknown. Without
     lookup only an address is taken: a name can take as long as the name server does."""
@@ -42,13 +55,21 @@ class RemoteLink(QObject):
     """received(address, args) is emitted for each message; MainWindow answers with
     state requests through send_state() and publishes its changes with publish()."""
     received = Signal(str, list)
+    paged_result = Signal(object)
     status_changed = Signal(str)
     _looked_up = Signal(str, int, object)  # a host name's lookup has finished on its thread
 
-    def __init__(self, snapshot, parent=None):
+    def __init__(self, snapshot, parent=None, *, context=None):
         """snapshot: callable returning osc_remote.snapshot() for the current state."""
         super().__init__(parent)
         self.snapshot = snapshot
+        self.context = context             # current (state, device, speed mode, cue)
+        self.global_on = True
+        self.paged_on = False
+        self.bank_size = 8
+        self.pages = {}                    # source endpoint -> PagedClient
+        self.idle_views = {}
+        self.target_page = None            # bank shown on a separate outgoing port
         self.sock = None
         self.clients = {}                  # (address, port) -> time of last packet
         self.target = None                 # (address, port) everything is also sent to
@@ -63,11 +84,24 @@ class RemoteLink(QObject):
         self._publish_timer = QTimer(self, interval=PUBLISH_MS, timeout=self.publish)
         self._level_timer = QTimer(self, interval=LEVEL_MS, timeout=self._send_levels)
 
+    def set_modes(self, global_on, paged_on, bank_size):
+        if self.global_on != global_on:
+            self.clients.clear()
+            self.sent.clear()
+            self._levels_sent.clear()
+        if self.paged_on != paged_on or self.bank_size != bank_size:
+            self.pages.clear()
+            self.idle_views.clear()
+            self.target_page = None
+        self.global_on, self.paged_on, self.bank_size = global_on, paged_on, bank_size
+        if self.sock is not None:
+            self._set_status(self._client_text())
+
     # ---- socket
-    def start(self, port):
+    def start(self, port, address=QHostAddress.AnyIPv4):
         self.stop()
         self.sock = QUdpSocket(self)
-        if not self.sock.bind(QHostAddress(QHostAddress.AnyIPv4), port):
+        if not self.sock.bind(QHostAddress(address), port):
             err = self.sock.errorString()
             self.sock = None
             self._set_status(f"error: port {port}: {err}")
@@ -76,7 +110,7 @@ class RemoteLink(QObject):
         self.sent = {}
         self._publish_timer.start()
         self._level_timer.start()
-        self._set_status(f"listening on UDP {port}")
+        self._set_status(f"listening on UDP {self.sock.localPort()}")
         return True
 
     def stop(self):
@@ -87,6 +121,11 @@ class RemoteLink(QObject):
             self.sock.deleteLater()
             self.sock = None
         self.clients.clear()
+        self.pages.clear()
+        self.idle_views.clear()
+        self.target_page = None
+        self._levels.clear()
+        self._levels_sent.clear()
         self._set_status("off")
 
     def _set_status(self, s):
@@ -101,17 +140,28 @@ class RemoteLink(QObject):
                 msgs = osc_remote.decode(bytes(dg.data()))
             except ValueError:
                 continue
-            new = key not in self.clients
-            self.clients[key] = time.monotonic()
-            if new:
-                self._set_status(self._client_text())
+            new = key not in self.clients and key not in self.pages
+            page = None
             for address, args in msgs:
-                self.received.emit(address, args)
-                if address.startswith("/send"):
-                    self.send_state((address, args), key)
+                if osc_paged.paged(address):
+                    if not self.paged_on:
+                        continue
+                    page = self._page_client(key)
+                    result = page.view.apply(*self.context(), address, args)
+                    if result.kind != "ignored":
+                        self.paged_result.emit(result)
+                elif self.global_on:
+                    self.clients[key] = time.monotonic()
+                    self.received.emit(address, args)
+                    if address.startswith("/send"):
+                        self.send_state((address, args), key)
+            if new and (key in self.clients or key in self.pages):
+                self._set_status(self._client_text())
+            if page is not None and page.view.refresh:
+                self._publish_page(page, self._page_addresses(key, page))
 
     def _client_text(self):
-        n = len(self.clients)
+        n = len(self.clients.keys() | self.pages.keys())
         port = self.sock.localPort() if self.sock else 0
         return f"listening on UDP {port} · {n} controller{'s' if n != 1 else ''}"
 
@@ -146,14 +196,21 @@ class RemoteLink(QObject):
         self.target_error = error
         if target != self.target:
             self.target = target
+            self.target_page = None
+            if target:
+                matching = [p for k, p in self.pages.items() if k[0] == target[0]]
+                self.target_page = self.pages.get(target) or max(matching, key=lambda p: p.seen, default=None)
+                if self.target_page:
+                    self.target_page.view.refresh = True
+            self._levels_sent.clear()
             self.sent = {}                 # the new target gets the whole state next
         if self.sock is not None and self.status != "off":
             self._set_status(self._client_text())
 
     def _targets(self):
         """Everyone to send to: the live controllers and the Send to host."""
-        targets = self._live_clients()
-        if self.target is not None and self.target not in targets:
+        targets = self._live_clients() if self.global_on else []
+        if self.global_on and self.target is not None and self.target not in targets:
             targets.append(self.target)
         return targets
 
@@ -166,11 +223,55 @@ class RemoteLink(QObject):
             self._set_status(self._client_text())
         return list(self.clients)
 
+    def _page_client(self, key):
+        if key not in self.pages:
+            view = self.idle_views.pop(key, None) or osc_paged.View(self.bank_size)
+            self.pages[key] = PagedClient(view)
+        page = self.pages[key]
+        page.seen = time.monotonic()
+        # A separate TouchOSC return port follows the controller at that host.
+        # An exact endpoint match takes priority over other clients on the same host.
+        if (self.target and self.target[0] == key[0] and self.target_page is not page
+                and (self.target == key or self.target not in self.pages)):
+            self.target_page = page
+            page.view.refresh = True
+        return page
+
+    def _page_addresses(self, key, page):
+        if self.target and self.target_page is page and self.target != key:
+            return [key, self.target]
+        return [key]
+
+    def _page_targets(self):
+        """Keep the configured TouchOSC destination alive even if it sends no polls."""
+        if not self.paged_on:
+            return
+        now = time.monotonic()
+        expired = [k for k, p in self.pages.items() if now - p.seen > CLIENT_TIMEOUT_S]
+        for k in expired:
+            # TouchOSC can sit idle for minutes. The next fader move must
+            # still address the bus and submix last shown on its screen.
+            self.idle_views[k] = self.pages.pop(k).view
+            if len(self.idle_views) > IDLE_VIEWS:
+                self.idle_views.pop(next(iter(self.idle_views)))
+        if expired:
+            self._set_status(self._client_text())
+        for key, page in self.pages.items():
+            yield page, self._page_addresses(key, page)
+        if self.target and self.target_page not in self.pages.values():
+            if self.target_page is None:
+                self.target_page = PagedClient(osc_paged.View(self.bank_size))
+            yield self.target_page, [self.target]
+
     def _send(self, packets, clients):
         if self.sock is None:
             return
         for host, port in clients:
             addr = QHostAddress(host)
+            # Never interpret our own feedback as button presses or fader moves.
+            if port == self.sock.localPort() and (addr.isLoopback() or addr.isNull()
+                    or addr == QHostAddress.AnyIPv4 or addr in QNetworkInterface.allAddresses()):
+                continue
             for p in packets:
                 self.sock.writeDatagram(p, addr, port)
 
@@ -180,9 +281,22 @@ class RemoteLink(QObject):
         values = osc_remote.select(self.snapshot(), request)
         self._send(osc_remote.encode_bundles(osc_remote.messages(values)), [client])
 
+    def _publish_page(self, page, targets):
+        state = page.view.snapshot(*self.context())
+        if page.view.refresh:
+            page.sent.clear()
+            page.levels.clear()
+            page.view.refresh = False
+        diff = osc_remote.changes(page.sent, state)
+        page.sent = state
+        if diff:
+            self._send(osc_remote.encode_bundles(osc_remote.messages(diff)), targets)
+
     def publish(self):
         """Send what changed since the last call to every connected controller. With nobody to
         tell, nothing is computed; the first controller then gets what changed meanwhile."""
+        for page, targets in self._page_targets():
+            self._publish_page(page, targets)
         targets = self._targets()
         if not targets:
             return
@@ -195,7 +309,7 @@ class RemoteLink(QObject):
     def wants_levels(self):
         """True while peak levels go out to someone: the window keeps reading the meters for
         that, shown or not."""
-        return self.sock is not None and self.levels_on and bool(self.clients or self.target)
+        return self.sock is not None and self.levels_on and bool(self.clients or self.pages or self.target)
 
     def add_peaks(self, kind, channels, peaks):
         """Linear peaks read from the engine; the highest per channel is kept until sent."""
@@ -212,6 +326,13 @@ class RemoteLink(QObject):
         if not self.levels_on:
             return
         targets = self._targets()
+        if self._levels:
+            for page, addresses in self._page_targets():
+                state = page.view.levels(*self.context()[:3], self._levels)
+                diff = osc_remote.changes(page.levels, state)
+                page.levels = state
+                if diff:
+                    self._send(osc_remote.encode_bundles(osc_remote.messages(diff)), addresses)
         out = {}
         for a, db in self._levels.items():
             if abs(db - self._levels_sent.get(a, 1e9)) >= LEVEL_STEP_DB:
@@ -235,44 +356,59 @@ class RemotePanel(Section):
         self.dev = dev
         r = remote_settings(st)
         g = QGridLayout(self)
-        self.enabled = QCheckBox("Allow OSC control")
+        self.enabled = QCheckBox("Global OSC")
         self.enabled.setToolTip("Speaks TotalMix FX's Global OSC, so TotalMix remotes (Q-SYS, "
                                 "Companion, Stream Deck, TouchOSC) work. Anyone on the network "
                                 "can change the mix while this is on.")
         self.enabled.setChecked(r["enabled"])
         self.enabled.toggled.connect(self._edit)
-        g.addWidget(self.enabled, 0, 0, 1, 2)
-        g.addWidget(key_label("UDP port"), 1, 0)
+        g.addWidget(self.enabled, 0, 0)
+        self.paged = QCheckBox("Paged OSC")
+        self.paged.setToolTip("Older TotalMix FX controllers with pages and banks of faders. "
+                              "Both modes can share the UDP port. Anyone on the network "
+                              "can change the mix while either mode is on.")
+        self.paged.setChecked(r["paged"])
+        self.paged.toggled.connect(self._edit)
+        g.addWidget(self.paged, 0, 1)
+        self.bank_size = WideList()
+        for size in osc_remote.BANK_SIZES:
+            self.bank_size.addItem(str(size), size)
+        self.bank_size.setCurrentIndex(self.bank_size.findData(r["bank_size"]))
+        self.bank_size.setEnabled(r["paged"])
+        self.bank_size.activated.connect(self._edit)
+        g.addWidget(key_label("Bank size"), 1, 0)
+        g.addWidget(self.bank_size, 1, 1)
+        g.addWidget(key_label("UDP port"), 2, 0)
         self.port = ClickOnlySpinBox()
         self.port.setRange(osc_remote.PORTS["port"][0], osc_remote.PORTS["port"][-1])
         self.port.setValue(r["port"])
         self.port.editingFinished.connect(self._edit)
-        g.addWidget(self.port, 1, 1)
-        g.addWidget(key_label("Send to"), 2, 0)
+        g.addWidget(self.port, 2, 1)
+        g.addWidget(key_label("Send to"), 3, 0)
         self.host = QLineEdit(r["host"])
         self.host.setPlaceholderText("controllers only")
         self.host.setToolTip("Replies always go back to where a controller sends from. A "
                              "controller that listens on a port of its own (TouchOSC, TotalMix's "
                              "Port outgoing) also gets everything at this host and port.")
         self.host.editingFinished.connect(self._edit)
-        g.addWidget(self.host, 2, 1)
-        g.addWidget(key_label("Port out"), 3, 0)
+        g.addWidget(self.host, 3, 1)
+        g.addWidget(key_label("Port out"), 4, 0)
         self.out_port = ClickOnlySpinBox()
         self.out_port.setRange(osc_remote.PORTS["out_port"][0], osc_remote.PORTS["out_port"][-1])
         self.out_port.setValue(r["out_port"])
         self.out_port.editingFinished.connect(self._edit)
-        g.addWidget(self.out_port, 3, 1)
-        g.addWidget(key_label("Status"), 4, 0)
+        g.addWidget(self.out_port, 4, 1)
+        g.addWidget(key_label("Status"), 5, 0)
         self.status = QLabel()
         self.status.setWordWrap(True)
-        g.addWidget(self.status, 4, 1)
+        g.addWidget(self.status, 5, 1)
         self.levels = QCheckBox("Send peak levels")
         self.levels.setChecked(r["levels"])
         self.levels.toggled.connect(self._edit)
-        g.addWidget(self.levels, 5, 0, 1, 2)
+        g.addWidget(self.levels, 6, 0, 1, 2)
         # the main window moves this row to the View tab's Window section
         self.tray_label = key_label("Tray icon")
-        g.addWidget(self.tray_label, 6, 0)
+        g.addWidget(self.tray_label, 7, 0)
         self.tray_mode = WideList()
         for value, text in tray.MODES:
             self.tray_mode.addItem(text, value)
@@ -281,13 +417,16 @@ class RemotePanel(Section):
                                   "is there, closing the window only hides it. Needs a desktop "
                                   "with a system tray.")
         self.tray_mode.activated.connect(self._tray_mode_chosen)
-        g.addWidget(self.tray_mode, 6, 1)
+        g.addWidget(self.tray_mode, 7, 1)
         g.setColumnStretch(1, 1)
         self.set_status("off")
 
     def _edit(self, *_):
         r = remote_settings(self.st)
         r["enabled"] = self.enabled.isChecked()
+        r["paged"] = self.paged.isChecked()
+        r["bank_size"] = self.bank_size.currentData()
+        self.bank_size.setEnabled(r["paged"])
         r["port"] = self.port.value()
         r["host"] = self.host.text().strip()
         r["out_port"] = self.out_port.value()

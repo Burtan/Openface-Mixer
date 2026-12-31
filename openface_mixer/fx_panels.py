@@ -807,14 +807,17 @@ class RoomEqPanel(FxPanel):
         top.addWidget(self.on)
         top.addSpacing(px(12))
         _, scale, lo, hi, default = fx.ROOM_DELAY
-        top.addWidget(self.knob("Delay", (scale, lo, hi, default), self.room["delay"],
-                                lambda v: self.set("delay", v), fmt=lambda v: f"{v:.1f}",
-                                unit="ms", step=0.1))
+        self.knobs["delay"] = self.knob("Delay", (scale, lo, hi, default), self.room["delay"],
+                                        lambda v: self.set("delay", v), fmt=lambda v: f"{v:.1f}",
+                                        unit="ms", step=0.1)
+        top.addWidget(self.knobs["delay"])
         _, scale, lo, hi, default = fx.VOLUME_CAL
-        top.addWidget(self.knob("Vol. Cal.", (scale, lo, hi, default), self.room["volcal"],
-                                lambda v: self.set("volcal", v), unit="dB", step=0.05,
-                                fmt=lambda v: f"{v:+.2f}" if v else "0.00",
-                                name="Volume calibration"))
+        self.knobs["volcal"] = self.knob("Vol. Cal.", (scale, lo, hi, default), self.room["volcal"],
+                                         lambda v: self.set("volcal", v), unit="dB", step=0.05,
+                                         fmt=lambda v: f"{v:+.2f}" if v else "0.00",
+                                         name="Volume calibration")
+        top.addWidget(self.knobs["volcal"])
+        self.combos = {}
         top.addStretch(1)
         self.lay.addLayout(top)
         self.bands = QFrame()
@@ -841,15 +844,16 @@ class RoomEqPanel(FxPanel):
                 t.setStyleSheet(f"QComboBox{{padding:{px(1)}px {px(3)}px;font-size:{px(9)}px}}"
                                 "QComboBox::drop-down{width:0px;border:none}")
                 t.setFixedWidth(px(62))
+                self.combos[f"t{b}"] = t
                 grid.addWidget(t, 1, col, Qt.AlignHCenter)
             for r, (kind, label, name, kw) in enumerate((
                     ("g", "Gain", "gain", dict(fmt=db_fmt, unit="dB")),
                     ("f", "Freq", "frequency", dict(fmt=fmt_hz, log=True, unit="Hz")),
                     ("q", "Q", "Q", {}))):
                 key = f"{kind}{b}"
-                grid.addWidget(self.knob(label, fx.room_param(self.m, key), self.room[key],
-                                         lambda v, k=key: self.set(k, v), name=f"Band {b} {name}",
-                                         **kw), r + 2, col, Qt.AlignHCenter)
+                self.knobs[key] = self.knob(label, fx.room_param(self.m, key), self.room[key],
+                                            lambda v, k=key: self.set(k, v), name=f"Band {b} {name}", **kw)
+                grid.addWidget(self.knobs[key], r + 2, col, Qt.AlignHCenter)
         self.lay.addWidget(self.bands)
         self._enable()
 
@@ -864,6 +868,19 @@ class RoomEqPanel(FxPanel):
         for c in self.channels:
             self.fx["room"][c][key] = v
         self.emit()
+
+    def refresh(self):
+        for key, knob in self.knobs.items():
+            knob.set_value(self.room[key])
+        for key, combo in self.combos.items():
+            combo.blockSignals(True)
+            combo.setCurrentIndex(self.room[key])
+            combo.blockSignals(False)
+        self.on.blockSignals(True)
+        self.on.setChecked(self.room["on"])
+        self.on.blockSignals(False)
+        self._enable()
+        self.update()
 
     def _enable(self):
         self.bands.setEnabled(self.room["on"])
@@ -881,6 +898,7 @@ class FxUnitPanel(FxPanel):
         self.fx, self.m = fxs, model
         self.unit = unit
         self.knobs = {}
+        self.combos = {}
         self.grids = []
         if unit is not None:
             self.hint = QLabel()
@@ -905,6 +923,7 @@ class FxUnitPanel(FxPanel):
         box_r, rl, head = box(self.rv_on)
         rtype = self.combo("Reverb type", fx.REVERB_TYPES, rv["type"],
                            lambda i: self.set("reverb", "type", i))
+        self.combos["reverb", "type"] = rtype
         head.addWidget(rtype)
         if "controlled" in self.fx:
             off = QPushButton("Set off")
@@ -941,8 +960,10 @@ class FxUnitPanel(FxPanel):
         self.ec_on = on_button("Delay" if self.unit else "Echo", ec["on"])
         self.ec_on.toggled.connect(lambda on: self.set("echo", "on", on))
         box_e, el, head = box(self.ec_on)
-        head.addWidget(self.combo("Delay type" if self.unit else "Echo type", fx.ECHO_TYPES, ec["type"],
-                                  lambda i: self.set("echo", "type", i)))
+        self.combos["echo", "type"] = self.combo(
+            "Delay type" if self.unit else "Echo type", fx.ECHO_TYPES, ec["type"],
+            lambda i: self.set("echo", "type", i))
+        head.addWidget(self.combos["echo", "type"])
         if "controlled" in self.fx:
             off = QPushButton("Set off")
             off.setToolTip("Explicitly turn echo off when the hardware state is unknown")
@@ -965,8 +986,9 @@ class FxUnitPanel(FxPanel):
         self.grids.append(("echo", grid, 2))
         hc = QHBoxLayout()
         hc.addWidget(caption("High Cut"))
-        hc.addWidget(self.combo("Echo high cut", fx.ECHO_HIGHCUTS, ec["highcut"],
-                                lambda i: self.set("echo", "highcut", i)))
+        self.combos["echo", "highcut"] = self.combo(
+            "Echo high cut", fx.ECHO_HIGHCUTS, ec["highcut"], lambda i: self.set("echo", "highcut", i))
+        hc.addWidget(self.combos["echo", "highcut"])
         el.addLayout(grid)
         el.addLayout(hc)
         el.addStretch(1)
@@ -997,6 +1019,15 @@ class FxUnitPanel(FxPanel):
             int(round(v)) if isinstance(cur, int) else round(float(v), 3)
         self.unit_changed.emit(unit)
         self.emit()
+        self.refresh_on()
+
+    def refresh(self):
+        for (unit, key), knob in self.knobs.items():
+            knob.set_value(self.fx[unit][key])
+        for (unit, key), combo in self.combos.items():
+            combo.blockSignals(True)
+            combo.setCurrentIndex(self.fx[unit][key])
+            combo.blockSignals(False)
         self.refresh_on()
 
     def refresh_on(self):
