@@ -677,7 +677,7 @@ class Strip(QFrame):
         self.dyn_btn = fx_button("D", "Dynamics and Auto Level")
         self.dyn_btn.clicked.connect(self.dyn_requested.emit)
         if show_fx:
-            fx_row = QHBoxLayout()
+            self.fx_row = fx_row = QHBoxLayout()
             fx_row.setSpacing(px(2))
             fx_row.addStretch()
             fx_row.addWidget(self.eq_btn)
@@ -732,22 +732,28 @@ class Strip(QFrame):
         self._set_title()
         self.set_selected(False)
 
-    def add_fx_level(self):
+    def add_fx_level(self, *, inline=False):
         self.width_px = px(self.FX_WIDTH)
         self.setFixedWidth(self.width_px)
         self.fx_level_box = QWidget()
         layout = QVBoxLayout(self.fx_level_box)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(px(2))
-        layout.addStretch()
+        if not inline:
+            layout.addStretch()
         self.fx_enable = small_button("FX", "#2ad4ff", width=24, tip="Enable FX send / return")
         self.fx_fader = Fader(compact=True)
-        self.fx_fader.setFixedHeight(px(80))
+        if not inline:
+            self.fx_fader.setFixedHeight(px(80))
         self.fx_fader.setToolTip("FX send / return level")
         self.fx_fader.type_requested.connect(self.type_fx_level)
-        layout.addWidget(self.fx_enable, 0, Qt.AlignHCenter)
-        layout.addWidget(self.fx_fader, 0, Qt.AlignHCenter)
-        layout.addStretch()
+        if inline:
+            self.fx_row.insertWidget(self.fx_row.count() - 1, self.fx_enable)
+        else:
+            layout.addWidget(self.fx_enable, 0, Qt.AlignHCenter)
+        layout.addWidget(self.fx_fader, 1 if inline else 0, Qt.AlignHCenter)
+        if not inline:
+            layout.addStretch()
         self._mid.addWidget(self.fx_level_box)
         self._set_title()
 
@@ -829,7 +835,7 @@ class Strip(QFrame):
             self._put_away = [w for w in (
                 self.settings_btn, self.pan, self.pan_text, self.solo, self.mute, self.cue,
                 self.stereo, self.eq_btn, self.dyn_btn, self.fader, self.value, self.peak,
-                self.destination, self.fx_level_box)
+                self.destination, self.fx_level_box, getattr(self, "fx_enable", None))
                 if w is not None and not w.isHidden()]
         for w in self._put_away:
             w.setVisible(not on)

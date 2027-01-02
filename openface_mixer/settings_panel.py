@@ -566,6 +566,14 @@ class SettingsPanel(QWidget):
             gl.addWidget(self.global_fx_btn, 2, 0)
             gl.addWidget(self.fx_presets_btn, 2, 1)
             lay.addWidget(global_box)
+        elif dev.key == "babyfacepro":
+            global_box = Section("FX")
+            gl = QGridLayout(global_box)
+            self.global_fx_btn = QPushButton("FX controls…")
+            self.fx_presets_btn = QPushButton("FX presets")
+            gl.addWidget(self.global_fx_btn, 0, 0)
+            gl.addWidget(self.fx_presets_btn, 0, 1)
+            lay.addWidget(global_box)
 
         # one value per row, as the other sections, so the state can be read at a glance; what
         # to do about a problem goes in the note below the rows

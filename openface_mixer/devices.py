@@ -129,6 +129,9 @@ class BabyfacePro(Device):
     phones_pairs = (1,)
     meter_rms = ("in", "play", "out")
 
+    def channel_has_settings(self, kind, c):
+        return True
+
     def present(self):
         for path in hardware.ASOUND_CARDS.parent.glob("card*/usbid"):
             try:

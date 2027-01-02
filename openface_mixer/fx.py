@@ -131,6 +131,8 @@ class Model:
     out_offset = 0                    # DSP channel of output 0
     room_eq = False
     eq_types = (("Peak", "Low Shelf", "High Pass"), ("Peak", "High Shelf", "Low Pass"))
+    low_cut_requires_eq = False
+    middle_types = None               # fixed Peak unless the driver offers a choice
     overrides = {}                    # (section, key) -> (scale, low, high, default)
 
     def strip_word(self, ch, section, i, raw):
@@ -229,7 +231,20 @@ class UCX2(Model):
         return _reg((self.out_offset + out) << 6 | self.REG_VOLCAL, raw)
 
 
-MODELS = {"ff802": FF802(), "ucx2": UCX2()}
+class BabyfaceEQ(Model):
+    """The driver has one DSP enable per channel and three selectable filters."""
+    key = "babyfacepro"
+    low_cut_requires_eq = True
+    middle_types = ("Off", "Peak", "Low Shelf", "High Shelf")
+    eq_types = (middle_types, middle_types)
+    overrides = {("lc", "freq"): (1, 1, 20000, 100)}
+    for band in range(1, 4):
+        overrides["eq", f"f{band}"] = (1, 1, 20000, 10 ** (band + 1))
+        overrides["eq", f"g{band}"] = (10, -24.0, 24.0, 0.0)
+        overrides["eq", f"q{band}"] = (100, 0.05, 10.0, 1.0)
+
+
+MODELS = {"ff802": FF802(), "ucx2": UCX2(), "babyfacepro": BabyfaceEQ()}
 
 
 def room_band_keys(b):
@@ -257,6 +272,8 @@ def default_channel(m):
         ch[section[0]] = False
         for key, _, _, _, default in m.params(section):
             ch[f"{section[0]}_{key}"] = default
+    if m.middle_types:
+        ch["eq_t2"] = 0
     return ch
 
 
@@ -610,9 +627,12 @@ CHANNEL_PRESET_SECTIONS = {"eq": (LOWCUT, EQ), "dyn": (DYNAMICS, AUTOLEVEL)}
 
 
 def copy_channel_preset(ch, kind):
-    return {f"{section[0]}{suffix}": ch[f"{section[0]}{suffix}"]
+    data = {f"{section[0]}{suffix}": ch[f"{section[0]}{suffix}"]
             for section in CHANNEL_PRESET_SECTIONS[kind]
             for suffix in [""] + [f"_{p[0]}" for p in section[1]]}
+    if kind == "eq" and "eq_t2" in ch:
+        data["eq_t2"] = ch["eq_t2"]
+    return data
 
 
 def prepare_channel_preset(kind, data, source, target):
@@ -622,6 +642,11 @@ def prepare_channel_preset(kind, data, source, target):
         raise ValueError("This channel effects preset is damaged.")
     expected = {f"{section[0]}{suffix}" for section in sections
                 for suffix in [""] + [f"_{p[0]}" for p in section[1]]}
+    if source.middle_types:
+        expected.add("eq_t2")
+        if (kind != "eq" or type(data.get("eq_t2")) is not int
+                or not 0 <= data["eq_t2"] < len(source.middle_types)):
+            raise ValueError("This channel effects preset is damaged.")
     if set(data) != expected:
         raise ValueError("This channel effects preset is damaged.")
     result, changes = {}, []
@@ -643,16 +668,30 @@ def prepare_channel_preset(kind, data, source, target):
                 if filter_name in target_types:
                     value = target_types.index(filter_name)
                 else:
-                    value = 0
-                    changes.append(f"{full}: {filter_name} replaced with {target_types[0]}")
+                    value = target_types.index("Peak")
+                    changes.append(f"{full}: {filter_name} replaced with Peak")
             else:
                 _k, _s, target_lo, target_hi, _d = next(
                     param for param in target.params(section) if param[0] == key)
                 adjusted = max(target_lo, min(target_hi, value))
+                if source.middle_types and not target.middle_types and key.startswith("q"):
+                    adjusted = round(adjusted, 1)
                 if adjusted != value:
                     changes.append(f"{full}: {value} adjusted to {adjusted}")
                 value = adjusted
             result[full] = value
+    if kind == "eq":
+        if target.middle_types:
+            result["eq_t2"] = data.get("eq_t2", target.middle_types.index("Peak"))
+            if not source.low_cut_requires_eq and result["lc"] and not result["eq"]:
+                result.update(eq=True, eq_t1=0, eq_t2=0, eq_t3=0)
+        elif source.middle_types:
+            result["lc"] &= result["eq"]
+            for b in range(1, 4):
+                if data[f"eq_t{b}"] == 0:
+                    result[f"eq_g{b}"] = 0.0
+            if data["eq_t2"] > 1:
+                changes.append("Band 2 uses Peak on this device")
     return result, changes
 
 
@@ -717,7 +756,7 @@ BAND_KINDS = {
 def eq_filters(ch, m):
     """The channel's active filters as biquads, for the response curve."""
     filters = []
-    if ch["lc"]:
+    if ch["lc"] and (not m.low_cut_requires_eq or ch["eq"]):
         # 6 dB/oct per order: a first-order-like slope drawn as cascaded 2nd-order sections
         order = ch["lc_slope"] + 1
         for _ in range(order // 2):
@@ -725,10 +764,10 @@ def eq_filters(ch, m):
         if order % 2:
             filters.append(_biquad("highpass", ch["lc_freq"], 0, 0.5))
     if ch["eq"]:
-        types1, types3 = m.eq_types
-        bands = ((types1[min(ch["eq_t1"], len(types1) - 1)], 1), ("Peak", 2),
-                 (types3[min(ch["eq_t3"], len(types3) - 1)], 3))
-        for name, b in bands:
+        for b, types in enumerate((m.eq_types[0], m.middle_types, m.eq_types[1]), 1):
+            name = types[min(ch[f"eq_t{b}"], len(types) - 1)] if types else "Peak"
+            if name == "Off" or not ch[f"eq_f{b}"]:
+                continue
             filters.append(_biquad(BAND_KINDS[name], ch[f"eq_f{b}"], ch[f"eq_g{b}"],
                                    ch[f"eq_q{b}"]))
     return filters

@@ -17,9 +17,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_ID, APP_NAME
-from . import arc, babyface_pro, commands, config, control_room, fx, hdspe, osc_remote, recorder, sinks, tray
+from . import arc, babyface_fx, babyface_pro, commands, config, control_room, fx, hdspe, osc_remote, recorder, sinks, tray
 from .channel_settings import ChannelSettings
-from .fx_panels import DynamicsPanel, EqPanel, FxUnitPanel, RoomEqPanel
+from .fx_panels import DynamicsPanel, EqPanel, FxUnitPanel, LiveEqPanel, RoomEqPanel
 from .config import (
     channel_fx_presets_file, device_block, load_device_choice, load_state, load_ui, load_ui_scale, load_window,
     presets_file, previous_mix_file, save_capture_levels, save_device_choice, save_sinks, save_state, save_ui,
@@ -193,8 +193,11 @@ class MainWindow(QMainWindow):
                 lambda on: self.set_global_fx_on("reverb", on))
             self.settings.delay_toggle.toggled.connect(
                 lambda on: self.set_global_fx_on("echo", on))
+        if dev.key in UFX_INPUT_DEVICES or self.live_fx:
             self.fx_preset_menu = QMenu(self)
             self.fx_preset_menu.aboutToShow.connect(self.fill_fx_presets)
+            if self.live_fx:
+                self.settings.global_fx_btn.setMenu(self.fx_btn.menu())
             self.settings.fx_presets_btn.setMenu(self.fx_preset_menu)
         self.arc_keys = arc.assignment(load_ui().get("arc_keys"))   # this computer's ARC
         self.control = ControlRoomPanel(self.st, self.arc_keys)
@@ -371,8 +374,17 @@ class MainWindow(QMainWindow):
         self.fx_btn.setToolTip("Reverb and Delay (Ctrl+E)" if self.dev.key in UFX_INPUT_DEVICES
                                else "Reverb and Echo (Ctrl+E)")
         self.fx_btn.setCursor(Qt.PointingHandCursor)
-        self.fx_btn.toggled.connect(self.show_fx_unit)
-        self.fx_btn.setVisible(self.dev.fx is not None or self.dev.key in UFX_INPUT_DEVICES)
+        self.live_fx = babyface_fx.Effects() if self.dev.key == "babyfacepro" else None
+        if self.live_fx:
+            self.fx_btn.setCheckable(False)
+            self.fx_btn.setToolTip("FX bus and metering (Ctrl+E) · use strip EQ for filters")
+            menu = QMenu(self.fx_btn)
+            menu.aboutToShow.connect(self.fill_live_fx_menu)
+            self.fx_btn.setMenu(menu)
+        else:
+            self.fx_btn.toggled.connect(self.show_fx_unit)
+        self.fx_btn.setVisible(self.dev.fx is not None or self.dev.key in UFX_INPUT_DEVICES
+                               or self.dev.key == "babyfacepro")
         top.addWidget(self.fx_btn)
 
         self.settings_btn = QPushButton()
@@ -450,8 +462,8 @@ class MainWindow(QMainWindow):
         """The standard settings key and a few for what people do most."""
         keys = (
             ("Ctrl+,", self.settings_btn.toggle),
-            ("Ctrl+E", lambda: (self.dev.fx is not None or self.dev.key in UFX_INPUT_DEVICES)
-             and self.fx_btn.toggle()),
+            ("Ctrl+E", self.fx_btn.showMenu if self.live_fx else
+             lambda: not self.fx_btn.isHidden() and self.fx_btn.toggle()),
             ("Ctrl+R", self.toggle_take),
             ("Ctrl+1", lambda: self.tabs.setCurrentIndex(0)),
             ("Ctrl+2", lambda: self.tabs.setCurrentIndex(1)),
@@ -729,8 +741,8 @@ class MainWindow(QMainWindow):
                       show_pan=True, show_stereo=has_pair or input_popup,
                       show_solo=True, show_settings=(kind == "in" and any(
                           self.dev.channel_has_settings(kind, ch) for ch in chans)) or (
-                          self.dev.fx is not None),
-                      show_fx=kind == "in" and self.dev.fx is not None,
+                          self.dev.fx is not None or self.live_fx is not None),
+                      show_fx=self.live_fx is not None or (kind == "in" and self.dev.fx is not None),
                       show_rec=self.record_shown)
             s.rec.setChecked(recorder.is_armed(self.st, key))
             s.rec.setEnabled(not self.record.recording)
@@ -752,7 +764,7 @@ class MainWindow(QMainWindow):
                 s.stereo.toggled.connect(lambda on, k=kind, ch=c: self.toggle_stereo(k, ch, on))
             s.mute.setChecked(self.st["mute"][kind][c])
             s.mute.toggled.connect(lambda on, k=kind, ch=chans: self.set_mute(k, ch, on))
-            if input_popup:
+            if input_popup or self.live_fx:
                 self.add_strip_fx(s)
             s.fader.changed.connect(lambda db, st=s: self.on_fader(st, db))
             s.pan.changed.connect(lambda v, k=kind, ch=chans: self.set_pan(k, ch, v))
@@ -876,7 +888,7 @@ class MainWindow(QMainWindow):
                       color=strip_color(self.st, key), icon=strip_icon(self.st, key),
                       show_settings=any(self.dev.channel_has_settings("out", ch)
                                         for ch in (2 * pair, 2 * pair + 1)),
-                      show_fx=self.dev.fx is not None)
+                      show_fx=self.dev.fx is not None or self.live_fx is not None)
             s.pair = pair
             o = self.st["out"][pair]
             s.set_fader(NEG_INF if o["gain"] is None else o["gain"])
@@ -885,7 +897,7 @@ class MainWindow(QMainWindow):
             s.clicked.connect(lambda pr=pair: self.select_out(pr, by_pair=True, reset_strips=True))
             s.fader.changed.connect(lambda db, st=s: self.on_fader(st, db))
             s.mute.toggled.connect(lambda on, pr=pair: self.set_out_mute(pr, on))
-            if self.dev.key in UFX_INPUT_DEVICES:
+            if self.dev.key in UFX_INPUT_DEVICES or self.live_fx:
                 self.add_strip_fx(s)
             s.context_requested.connect(lambda pos, st=s: self.strip_menu(st, pos))
             s.rename_requested.connect(lambda st=s: self.rename_strip(st))
@@ -968,7 +980,8 @@ class MainWindow(QMainWindow):
         for scroll, strips, row in ((self.control_mixer, self.control_strips, self.row_out),
                                     (self.control_playback, self.control_playback_strips, self.row_play),
                                     (self.control_capture, self.control_capture_strips, self.row_in)):
-            wanted = len(strips) * px(Strip.WIDTH + 2)
+            width = Strip.FX_WIDTH if self.live_fx and row is self.row_out else Strip.WIDTH
+            wanted = len(strips) * px(width + 2)
             scroll.setFixedWidth(min(wanted, available))
             extra = scroll.horizontalScrollBar().sizeHint().height() if wanted > available else 0
             scroll.setMinimumHeight(px(Strip.FOLDED) + extra if row.folded else 0)
@@ -1067,9 +1080,11 @@ class MainWindow(QMainWindow):
                           show_pan=False, show_cue=True,
                           show_settings=any(self.dev.channel_has_settings("out", ch)
                                             for ch in (2 * pair, 2 * pair + 1)),
-                          show_fx=self.dev.fx is not None)
+                          show_fx=self.dev.fx is not None or self.live_fx is not None)
                 s.pair = target
                 s.output_pair = pair
+                if self.live_fx:
+                    self.add_strip_fx(s)
                 s.setEnabled(pair in assignments[3] and (
                     name != "Speaker B" or control_room.has_speaker_b(self.st)
                     or (cr["main"] == control_room.NO_PAIR and 2 * pair in assignments[4])))
@@ -1459,13 +1474,15 @@ class MainWindow(QMainWindow):
         pair = strip.channels[0] // 2 * 2
         present = set(self.channels(strip.kind)) if input_popup else set()
         available = input_popup and {pair, pair + 1} <= present and self.shown(strip.kind, pair)
-        popup = ChannelSettings(self.dev, self.st["hw"], strip.kind, strip.channels,
+        if self.live_fx:
+            self.refresh_live_fx()
+        popup = ChannelSettings(self.dev, self.st.get("hw", {}), strip.kind, strip.channels,
                                 strip.name, self, input_mix=self.st if input_popup else None,
-                                stereo_available=available)
+                                stereo_available=available, live_fx=self.live_fx)
         popup.setAttribute(Qt.WA_DeleteOnClose)
         if self.dev.family == "former":   # these are all part of the configuration
             popup.changed.connect(lambda: self.st["hw"].update(edited=True))
-        popup.changed.connect(self.push_matrix)
+        popup.changed.connect(self.refresh_live_fx if self.live_fx else self.push_matrix)
         popup.changed.connect(self.refresh_settings_buttons)
         popup.room_eq_requested.connect(lambda: self.open_fx_panel(strip, "room"))
         if input_popup:
@@ -1479,6 +1496,15 @@ class MainWindow(QMainWindow):
     def refresh_settings_buttons(self):
         f = self.st["hw"].get("fx") if self.dev.fx is not None else None
         for s in [*self.strips.values(), *self.control_strips]:
+            if self.live_fx:
+                s.set_settings_active(self.live_fx.strip_active(s.kind, s.channels))
+                if s.kind != "play":
+                    channels = [self.live_fx.channel(s.kind, c) for c in s.channels]
+                    s.eq_btn.setEnabled(all(channels))
+                    key = strip_key("out", s.output_pair) if hasattr(s, "output_pair") else s.key
+                    s.set_fx_active(any(ch and ch["eq"] for ch in channels), False,
+                                    ["eq"] if ("eq", key) in self.fx_panels else [])
+                continue
             own = fx.effect_channels(s.kind, s.channels)
             if s.kind == "play":
                 s.set_settings_active(bool(f) and any(f["send"]["play"][c] is not None
@@ -1508,9 +1534,12 @@ class MainWindow(QMainWindow):
         return self.st["hw"][key], strip.channels
 
     def add_strip_fx(self, strip):
-        strip.add_fx_level()
-        values, _ = self.strip_fx_values(strip)
-        if values is None:
+        strip.add_fx_level(inline=self.live_fx is not None)
+        if self.live_fx:
+            strip.dyn_btn.hide()
+            if strip.kind == "play":
+                strip.eq_btn.hide()
+        elif self.strip_fx_values(strip)[0] is None:
             strip.fx_enable.setEnabled(False)
             strip.fx_fader.setEnabled(False)
             strip.fx_enable.setToolTip("Playback FX send is not supported on this model yet")
@@ -1522,11 +1551,16 @@ class MainWindow(QMainWindow):
         self.refresh_strip_fx(strip)
 
     def refresh_strip_fx(self, strip):
-        values, channels = self.strip_fx_values(strip)
-        if values is None:
-            return
-        level = values[channels[0]]
-        on = level is not None and level > fx.FX_MIN_DB
+        if self.live_fx:
+            level = self.live_fx.level(strip.kind, strip.channels[0])
+            strip.fx_enable.setEnabled(level is not None)
+            on = level is not None and level != NEG_INF
+        else:
+            values, channels = self.strip_fx_values(strip)
+            if values is None:
+                return
+            level = values[channels[0]]
+            on = level is not None and level > fx.FX_MIN_DB
         if on:
             self.st["fx_last"][strip.key] = level
         strip.fx_enable.blockSignals(True)
@@ -1544,10 +1578,20 @@ class MainWindow(QMainWindow):
         strip.fx_fader.setAccessibleName(f"{strip.name} {label}: {value}")
 
     def set_strip_fx(self, strip, db):
+        level = None if db is None or db <= fx.FX_MIN_DB else round(min(0.0, db), 1)
+        if self.live_fx:
+            error = self.live_fx.set_level(strip.kind, strip.channels, level)
+            if error:
+                self.notify(error)
+                self.refresh_live_fx()
+            else:
+                for other in [*self.strips.values(), *self.control_strips]:
+                    if other.kind == strip.kind and other.channels[0] // 2 == strip.channels[0] // 2:
+                        self.refresh_strip_fx(other)
+            return
         values, channels = self.strip_fx_values(strip)
         if values is None:
             return
-        level = None if db is None or db <= fx.FX_MIN_DB else round(min(0.0, db), 1)
         if level is not None:
             self.st["fx_last"][strip.key] = level
         for c in channels:
@@ -1560,12 +1604,19 @@ class MainWindow(QMainWindow):
         key = (which, strip.key)
         panel = self.fx_panels.get(key)
         if panel is None:
-            f, model = self.st["hw"]["fx"], self.dev.fx
-            if which == "room":
+            f, model = self.st.get("hw", {}).get("fx"), self.dev.fx
+            if self.live_fx:
+                self.refresh_live_fx()
+                if which != "eq" or not all(self.live_fx.channel(strip.kind, c) for c in strip.channels):
+                    self.notify("Hardware EQ needs the proprietary Babyface Pro driver")
+                    return
+                panel = LiveEqPanel(strip.name, self.live_fx, strip.kind, strip.channels, self)
+            elif which == "room":
                 panel = RoomEqPanel(strip.name, f, model, strip.channels, self)
             else:
                 cls = EqPanel if which == "eq" else DynamicsPanel
                 panel = cls(strip.name, f, model, strip.kind, strip.channels, self)
+            if which != "room":
                 menu = QMenu(panel)
                 menu.aboutToShow.connect(lambda k=key, m=menu: self.fill_channel_fx_presets(k, m))
                 panel.presets_btn.setMenu(menu)
@@ -1605,7 +1656,7 @@ class MainWindow(QMainWindow):
 
     def add_fx_panel(self, key, panel):
         panel.setAttribute(Qt.WA_DeleteOnClose)
-        panel.changed.connect(self.fx_changed)
+        panel.changed.connect(self.refresh_settings_buttons if self.live_fx else self.fx_changed)
         panel.closed.connect(lambda: self.fx_panel_closed(key, panel))
         self.fx_panels[key] = panel
         self.refresh_settings_buttons()
@@ -1649,6 +1700,37 @@ class MainWindow(QMainWindow):
                 panel.close()
             elif which != "room":
                 panel.setWindowTitle(f"{strip.name} — {'EQ' if which == 'eq' else 'Dynamics'}")
+
+    def refresh_live_fx(self):
+        self.live_fx.refresh()
+        for strip in [*self.strips.values(), *self.control_strips]:
+            self.refresh_strip_fx(strip)
+        for panel in list(self.fx_panels.values()):
+            panel.refresh()
+        self.refresh_settings_buttons()
+
+    def fill_live_fx_menu(self):
+        self.refresh_live_fx()
+        menu = self.fx_btn.menu()
+        menu.clear()
+        for label, name in babyface_fx.SWITCHES:
+            value = self.live_fx.value(name)
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setEnabled(value is not None)
+            action.setChecked(bool(value))
+            action.triggered.connect(lambda on, n=name: self.set_live_switch(n, on))
+        menu.addSeparator()
+        self.fx_preset_menu.setTitle("FX presets")
+        menu.addMenu(self.fx_preset_menu)
+        menu.addAction("Host FX requires an external effect processor" if self.live_fx.ctrls else
+                       "Requires snd-usb-babyface-pro in proprietary mode").setEnabled(False)
+
+    def set_live_switch(self, name, on):
+        error = self.live_fx.write(name, int(on))
+        if error:
+            self.notify(error)
+            self.refresh_live_fx()
 
     def show_fx_unit(self, on):
         """Reverb and Echo, at the end of the outputs row (the FX button)."""
@@ -1837,8 +1919,14 @@ class MainWindow(QMainWindow):
         if name in bank and not ask(self, "Replace preset", f"Replace “{name}”?", "Replace"):
             return
         strip = self.strips[key[1]]
-        channel = self.st["hw"]["fx"][strip.kind][strip.channels[0]]
-        bank[name] = {"model": self.dev.fx.key, "data": fx.copy_channel_preset(channel, key[0])}
+        if self.live_fx:
+            panel = self.fx_panels.get(key)
+            if panel is None:
+                return
+            channel, model = panel.ch, panel.m
+        else:
+            channel, model = self.st["hw"]["fx"][strip.kind][strip.channels[0]], self.dev.fx
+        bank[name] = {"model": model.key, "data": fx.copy_channel_preset(channel, key[0])}
         try:
             save_channel_fx_presets(channel_fx_presets_file(), banks)
         except OSError as e:
@@ -1857,12 +1945,18 @@ class MainWindow(QMainWindow):
                                 f"Preset “{name}” no longer exists.")
             return
         data, changes = fx.prepare_channel_preset(
-            key[0], preset["data"], fx.MODELS[preset["model"]], self.dev.fx)
+            key[0], preset["data"], fx.MODELS[preset["model"]],
+            self.live_fx.model if self.live_fx else self.dev.fx)
         if changes and not ask(self, "Adapt channel effects preset",
                                "This device cannot reproduce some settings:\n\n" +
                                "\n".join(changes) + "\n\nApply the adjusted preset?", "Apply"):
             return
         strip = self.strips[key[1]]
+        if self.live_fx:
+            panel = self.fx_panels.get(key)
+            if panel and panel.apply_preset(data):
+                self.notify(f"Recalled “{name}” for {strip.name}")
+            return
         fx.paste_channel(self.st["hw"]["fx"], strip.kind,
                          fx.effect_channels(strip.kind, strip.channels), data, self.dev.fx)
         panel = self.fx_panels.get(key)
@@ -1908,8 +2002,14 @@ class MainWindow(QMainWindow):
                                         text=old_name or f"FX {index + 1}")
         if not ok or not name.strip():
             return
-        hw = self.st["hw"]
-        if self.dev.fx:
+        hw = self.st.get("hw", {})
+        if self.live_fx:
+            levels = self.live_fx.bus_preset()
+            if not levels:
+                self.notify("No Babyface FX controls available")
+                return
+            snapshot = {"babyfacepro": levels}
+        elif self.dev.fx:
             data = hw["fx"]
             snapshot = {key: copy.deepcopy(data[key]) for key in ("reverb", "echo", "send", "ret")}
         else:
@@ -1926,6 +2026,12 @@ class MainWindow(QMainWindow):
 
     def recall_fx_preset(self, index):
         preset = self.st["fx_presets"][index]
+        if self.live_fx:
+            data = preset.get("data") if isinstance(preset, dict) else None
+            error = self.live_fx.recall_bus(data.get("babyfacepro") if isinstance(data, dict) else None)
+            self.refresh_live_fx()
+            self.notify(error or f"Recalled FX preset {index + 1}")
+            return
         try:
             data, last = fx.checked_preset(preset, self.dev)
         except ValueError as e:
@@ -1953,10 +2059,25 @@ class MainWindow(QMainWindow):
         self.notify(f"Recalled FX preset {index + 1}")
 
     def copy_effects(self, strip):
-        self.fx_clipboard = fx.copy_channel(self.st["hw"]["fx"], strip.kind, strip.channels[0])
+        if self.live_fx:
+            self.refresh_live_fx()
+            self.fx_clipboard = [self.live_fx.channel(strip.kind, c) for c in strip.channels]
+            if not all(self.fx_clipboard):
+                self.fx_clipboard = None
+                self.notify("Hardware EQ unavailable")
+                return
+        else:
+            self.fx_clipboard = fx.copy_channel(self.st["hw"]["fx"], strip.kind, strip.channels[0])
         self.notify(f"Copied the effects of {strip.name}")
 
     def paste_effects(self, strip):
+        if self.live_fx:
+            settings = [self.fx_clipboard[i % len(self.fx_clipboard)]
+                        for i in range(len(strip.channels))]
+            error = self.live_fx.apply_eq(strip.kind, strip.channels, settings)
+            self.refresh_live_fx()
+            self.notify(error or f"Pasted effects into {strip.name}")
+            return
         fx.paste_channel(self.st["hw"]["fx"], strip.kind,
                          fx.effect_channels(strip.kind, strip.channels), self.fx_clipboard,
                          self.dev.fx)
@@ -2160,12 +2281,13 @@ class MainWindow(QMainWindow):
                                 lambda db: self.move_fader(strip, db))
         menu.addAction("Fader to 0 dB", lambda: move(0.0))
         menu.addAction("Fader to -∞", lambda: move(NEG_INF))
-        if self.dev.fx is not None and strip.kind in ("in", "out"):
+        if (self.dev.fx or self.live_fx) and strip.kind in ("in", "out"):
             menu.addSeparator()
             if not (control or strip).folded:
                 menu.addAction("EQ…", lambda: self.open_fx_panel(strip, "eq", anchor=control))
-                menu.addAction("Dynamics…",
-                               lambda: self.open_fx_panel(strip, "dyn", anchor=control))
+                if self.dev.fx:
+                    menu.addAction("Dynamics…",
+                                   lambda: self.open_fx_panel(strip, "dyn", anchor=control))
             menu.addAction("Copy effects", lambda: self.copy_effects(strip))
             paste = menu.addAction("Paste effects", lambda: self.paste_effects(strip))
             paste.setEnabled(self.fx_clipboard is not None)
@@ -3049,6 +3171,8 @@ class MainWindow(QMainWindow):
                 self.rebuild_all()
         self.status.setText(txt)
         active = s is not None and s["hw"] == "active"
+        if self.live_fx and active != self._hw_active:
+            self.refresh_live_fx()
         if active and not self._hw_seen:
             self._hw_seen = True
             self.sync_login_start()     # the interface is there: restore its mix at every login

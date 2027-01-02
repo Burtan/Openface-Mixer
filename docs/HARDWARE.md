@@ -32,6 +32,44 @@ routes and master levels.
   optical sources stereo because the driver only accepts left-to-left and right-to-right
   sends for those pairs. Use Class Compliant mode for arbitrary mono cross-routing.
 
+### Babyface Pro effects
+
+In proprietary mode, click **EQ** on an input, output or Control Room strip to
+open the shared EQ graph. Select the channel on a stereo strip, then turn on
+**EQ** to enable the three bands and low cut. Choose a filter type for each
+band you want to use. The driver has 21 EQ slots at single speed, 10 at
+double speed and 5 at quad speed.
+
+**Reset** and **Presets** affect only the selected side. EQ presets share the
+existing library with Fireface interfaces. Review any filter substitutions or
+range adjustments before recall. Right-click a strip to copy or paste EQ and
+low cut together. Stereo copies preserve both sides, a mono source applies to
+both sides of a stereo destination, and a mono destination takes the left side.
+
+The strip settings gear opens phase inversion for each channel and an FX level
+knob. Input and playback strips also offer hardware stereo width and mid/side
+processing for the pair, even when the channels are displayed separately.
+Width ranges from −1 (swapped) through 0 (mono) to 1 (stereo). Linked analog
+inputs have separate send knobs and a stereo FX send switch.
+
+Use the small **FX** fader beside an input or playback fader to set its send,
+or beside an output to set its return. Optical inputs, playback and output pairs
+share one level per pair. Linked analog inputs adjust both sends together.
+
+The toolbar **FX** menu (**Ctrl+E**) refreshes driver values and offers stereo
+analog sends, post-FX meters and **Host FX**. Host FX mixes the computer’s FX
+return into the outputs. For reverb or delay, route the FX bus through a separate
+host processor before enabling this switch.
+
+**FX presets** in Settings or the FX menu stores ten named combinations of
+FX sends, returns, stereo send switches and post-FX metering. Host FX remains
+manual so recalling a preset cannot switch on computer playback. EQ presets
+are separate. The driver has no reverb, delay, dynamics, Auto Level or Room EQ
+parameters.
+
+Edits go directly to ALSA and are outside mixer snapshots. Controls unavailable
+in the installed driver are disabled. The control layout was checked with 0.2.19.
+
 ### Front panel wheel
 
 In proprietary mode, the Linux driver reports wheel changes through ALSA. With

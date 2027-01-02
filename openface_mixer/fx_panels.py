@@ -511,7 +511,7 @@ class StripPanel(FxPanel):
         self.lay = QVBoxLayout(self.content)
         self.lay.setContentsMargins(0, 0, 0, 0)
         self.lay.setSpacing(px(8))
-        buttons = QHBoxLayout()
+        self.buttons = buttons = QHBoxLayout()
         buttons.addStretch(1)
         self.reset_btn = QPushButton("Reset")
         self.reset_btn.setToolTip(f"Restore {what} defaults and switch the effects off")
@@ -599,7 +599,9 @@ class EqPanel(StripPanel):
         curve = CurveView(
             lambda: fx.eq_filters(self.ch, self.m),
             markers_fn=lambda: [(self.ch[f"eq_f{b}"], EQ_BAND_COLORS[b - 1])
-                                for b in range(1, 4)] if self.ch["eq"] else [])
+                                for b in range(1, 4)
+                                if not self.m.middle_types or self.ch[f"eq_t{b}"]]
+                               if self.ch["eq"] else [])
         curve.setToolTip("Overall response; colored markers show the EQ band frequencies.")
         curve.setMinimumSize(px(220), px(72))
         curve.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -639,7 +641,7 @@ class EqPanel(StripPanel):
         bands = QHBoxLayout()
         bands.setSpacing(px(10))
         types1, types3 = self.m.eq_types
-        for b, types in ((1, types1), (2, None), (3, types3)):
+        for b, types in ((1, types1), (2, self.m.middle_types), (3, types3)):
             col = QVBoxLayout()
             col.setSpacing(px(2))
             top = QHBoxLayout()
@@ -693,6 +695,64 @@ class EqPanel(StripPanel):
         for b, types in ((1, types1), (3, types3)):
             name = types[min(self.ch[f"eq_t{b}"], len(types) - 1)]
             self.knobs[f"eq_g{b}"].setEnabled(self.ch["eq"] and "Pass" not in name)
+
+
+class LiveEqPanel(EqPanel):
+    """Edit a driver's individual channels with the shared EQ knobs and curve."""
+    def __init__(self, name, driver, kind, channels, parent):
+        self.driver = driver
+        self.window_owner = parent
+        self.side = 0
+        self.current = driver.channel(kind, channels[0])
+        super().__init__(name, None, driver.model, kind, channels, parent)
+        self.reset_btn.setToolTip("Reset EQ and low cut on the selected channel")
+        self.switches["eq"].setToolTip("Master enable for all three bands and low cut")
+        if len(channels) > 1:
+            self.channel = self.combo("Edit channel", [parent.standard_label(kind, c)
+                                                       for c in channels], 0, self.select)
+            self.buttons.insertWidget(0, self.channel)
+
+    def reset_effects(self):
+        self.apply_preset(fx.copy_channel_preset(fx.default_channel(self.m), "eq"))
+
+    def apply_preset(self, data):
+        error = self.driver.apply_eq(self.kind, [self.channels[self.side]], [data])
+        if error:
+            self.window_owner.notify(error)
+        self.refresh()
+        self.changed.emit()
+        return not error
+
+    @property
+    def ch(self):
+        return self.current
+
+    def refresh(self):
+        current = self.driver.channel(self.kind, self.channels[self.side])
+        if current is None:
+            self.close()
+            return
+        self.current = current
+        super().refresh()
+
+    def _enable(self):
+        super()._enable()
+        self.switches["lc"].setEnabled(self.ch["eq"])
+        self.lc_box.setEnabled(self.ch["eq"])
+        for b in range(1, 4):
+            for param in "gfq":
+                self.knobs[f"eq_{param}{b}"].setEnabled(bool(self.ch["eq"] and self.ch[f"eq_t{b}"]))
+
+    def select(self, side):
+        self.side = side
+        self.refresh()
+
+    def set(self, key, v):
+        error = self.driver.edit(self.kind, self.channels[self.side], key, v, self.ch)
+        if error:
+            self.window_owner.notify(error)
+        self.refresh()
+        self.changed.emit()
 
 
 class DynamicsPanel(StripPanel):

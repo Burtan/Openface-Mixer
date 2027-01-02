@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 from . import fireface400 as ff400
 from . import fireface800 as ff800
 from . import fireface802 as ff
-from . import fx
+from . import babyface_fx, fx
 from . import ucx2, ufx, ufx2, ufx3, ufxplus
 from .fx_panels import LevelKnob, ValueKnob
 from .theme import key_label, px
@@ -41,7 +41,7 @@ class ChannelSettings(QFrame):
     stereo_requested = Signal(bool)
 
     def __init__(self, dev, settings, kind, channels, title, parent=None, input_mix=None,
-                 stereo_available=False):
+                 stereo_available=False, live_fx=None):
         """settings: the device settings dict (st["hw"]), edited in place."""
         super().__init__(parent, Qt.Popup)
         self.setObjectName("chansettings")
@@ -65,6 +65,9 @@ class ChannelSettings(QFrame):
         grid.setHorizontalSpacing(px(10))
         grid.setVerticalSpacing(px(5))
         lay.addLayout(grid)
+        if live_fx is not None:
+            self._build_live_fx(lay, grid, live_fx)
+            return
         if kind != "play":
             {ff800: self._build_ff800, ff400: self._build_ff400, ucx2: self._build_ucx2,
              ufx: self._build_ufx, ufx2: self._build_ufx2,
@@ -88,6 +91,56 @@ class ChannelSettings(QFrame):
                             "Does not change the hardware FX send.\n" + knob.toolTip())
             knob.changed.connect(lambda value: self._set(widths, [pair], value))
             lay.addWidget(knob)
+
+    def _build_live_fx(self, lay, grid, driver):
+        def commit(error):
+            if error:
+                self.parentWidget().notify(error)
+                self.close()
+            self.changed.emit()
+
+        def switch(label, name, side=0):
+            value = driver.value(name, side)
+            button = QCheckBox(label)
+            button.setEnabled(value is not None)
+            button.setChecked(bool(value))
+            button.clicked.connect(lambda on: commit(driver.write(name, int(on), side)))
+            grid.addWidget(button, grid.rowCount(), 0, 1, 2)
+
+        for c in self.channels:
+            pair, phase, side = babyface_fx.strip_controls(self.kind, c)
+            label = self.parentWidget().standard_label(self.kind, c)
+            switch(f"Invert phase · {label}", phase, side)
+        row = QHBoxLayout()
+        if pair:
+            switch(f"Mid/side · {pair}", pair + " MS Processor Switch")
+            if self.kind == "in" and self.channels[0] < 4:
+                switch(f"Stereo FX send · {pair}", pair + " FX Send Stereo Switch")
+            width = driver.value(pair + " Width")
+            knob = ValueKnob("Width", -1, 1, width / 100 if width is not None else 1, 1, 0.01)
+            knob.setEnabled(width is not None)
+            knob.setToolTip(f"{pair} · 1 stereo, 0 mono, −1 swapped")
+            knob.changed.connect(lambda v: commit(driver.write(pair + " Width", round(v * 100))))
+            row.addWidget(knob)
+        # Each analog input has its own send, even when linked in the mixer.
+        seen = set()
+        for c in self.channels:
+            name = babyface_fx.controls(self.kind, c)[2]
+            if name in seen:
+                continue
+            seen.add(name)
+            level = driver.level(self.kind, c)
+            label = "FX Return" if self.kind == "out" else "FX Send"
+            if self.kind == "in" and c < 4 and len(self.channels) > 1:
+                label = f"AN{c + 1} FX"
+            knob = LevelKnob(label, level)
+            knob.setEnabled(level is not None)
+            knob.changed.connect(lambda _, k=knob, ch=c: commit(
+                driver.set_level(self.kind, [ch], k.level())))
+            row.addWidget(knob)
+        lay.addLayout(row)
+        if not driver.ctrls:
+            lay.addWidget(QLabel("Requires snd-usb-babyface-pro in proprietary mode"))
 
     def _build_fx(self, lay, model):
         """FX Send (inputs, playback) or FX Return (outputs), as in TotalMix's channel settings;
